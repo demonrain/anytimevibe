@@ -1212,6 +1212,17 @@ function isAgyGenericTerminated(text: string | undefined | null): boolean {
   return /agent execution terminated due to error/i.test(value);
 }
 
+/**
+ * Agy can report a transport EOF after the model has already streamed its
+ * complete answer. This is a provider-side close during SSE cleanup, not a
+ * task failure, so it is only safe to ignore when assistant output exists.
+ */
+export function isAgyPostCompletionTransportError(text: string | undefined | null): boolean {
+  const value = stripAnsi(String(text || ""));
+  return /API error(?:\s*\(attempt\s*\d+\))?.*(?:unexpected EOF|\bEOF\b)/i.test(value)
+    && /streamGenerateContent|request failed:\s*Post/i.test(value);
+}
+
 /** Pull the actionable Google/agy error out of a stderr/glog line. */
 function extractAgyStderrCause(line: string): string | undefined {
   const value = stripAnsi(line);
@@ -1438,6 +1449,13 @@ function handleAntigravityLine(
     const status = String(result.status || "").toUpperCase();
     const errorText = String(result.error || result.response || "").trim();
     if (status === "ERROR" || status === "INVALID") {
+      // The Google SSE endpoint may close with an EOF after emitting the final
+      // response. Keep the already streamed answer and let normal process exit
+      // handling mark the turn completed instead of persisting a false error.
+      if (status === "ERROR" && state.sawAssistant && state.text.trim()
+        && isAgyPostCompletionTransportError(errorText)) {
+        return;
+      }
       // Do not persist a bogus resume id echoed back on trajectory-not-found errors.
       if (isAgyTrajectoryNotFound(errorText)) {
         if (options.providerSessionId && resultConversationId === options.providerSessionId) {
