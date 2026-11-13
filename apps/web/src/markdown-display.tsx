@@ -1,31 +1,60 @@
 import { useEffect, useId, useState } from "react";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { fileCitationMarkdownAtStart } from "./file-citation";
 
 const BREAK_TAG_PATTERN = /<br\s*\/?>|&lt;br\s*\/?&gt;/gi;
 
-function replaceBreakTagsOutsideInlineCode(line: string): string {
+type MarkdownRange = { start: number; end: number };
+type MarkdownNode = { type: string; position?: { start: { offset?: number | undefined }; end: { offset?: number | undefined } } | undefined; children?: MarkdownNode[] | undefined };
+
+function protectedMarkdownRanges(text: string): MarkdownRange[] {
+  const ranges: MarkdownRange[] = [];
+  const protectedTypes = new Set(["code", "inlineCode", "link", "linkReference", "image", "imageReference", "definition"]);
+  const visit = (node: MarkdownNode) => {
+    if (protectedTypes.has(node.type) && node.position?.start.offset !== undefined && node.position.end.offset !== undefined) {
+      ranges.push({ start: node.position.start.offset, end: node.position.end.offset });
+      return;
+    }
+    node.children?.forEach(visit);
+  };
+  visit(fromMarkdown(text));
+  return ranges;
+}
+
+function normalizeProseLine(line: string, offset: number, ranges: MarkdownRange[], state: { index: number }, breakText: string): string {
   let output = "";
   let cursor = 0;
-  let codeDelimiter = "";
 
   while (cursor < line.length) {
-    if (line[cursor] === "`") {
-      let end = cursor + 1;
-      while (line[end] === "`") end += 1;
-      const delimiter = line.slice(cursor, end);
-      output += delimiter;
-      if (!codeDelimiter) codeDelimiter = delimiter;
-      else if (delimiter.length >= codeDelimiter.length) codeDelimiter = "";
+    while (ranges[state.index] && ranges[state.index]!.end <= offset + cursor) state.index += 1;
+    const range = ranges[state.index];
+    if (range && range.start <= offset + cursor) {
+      const end = Math.min(line.length, range.end - offset);
+      output += line.slice(cursor, end);
       cursor = end;
       continue;
     }
-
-    if (!codeDelimiter) {
+    if (line[cursor] === "\\" && /[!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~]/.test(line[cursor + 1] || "")) {
+      output += line.slice(cursor, cursor + 2);
+      cursor += 2;
+      continue;
+    }
+    {
+      const citeMarker = line[cursor] === "[" ? /^\[cite\][ \t]*(?=:codex-file-citation\{)/.exec(line.slice(cursor)) : null;
+      const citation = line[cursor] === ":" || citeMarker
+        ? fileCitationMarkdownAtStart(line.slice(cursor + (citeMarker?.[0].length || 0)))
+        : undefined;
+      if (citation) {
+        output += citation.markdown;
+        cursor += citation.length + (citeMarker?.[0].length || 0);
+        continue;
+      }
       BREAK_TAG_PATTERN.lastIndex = cursor;
       const match = BREAK_TAG_PATTERN.exec(line);
       if (match?.index === cursor) {
         // Two trailing spaces make this a Markdown hard break without enabling
         // raw HTML rendering for arbitrary model output.
-        output += "  \n";
+        output += breakText;
         cursor += match[0].length;
         continue;
       }
@@ -39,36 +68,45 @@ function replaceBreakTagsOutsideInlineCode(line: string): string {
 }
 
 /**
- * Normalize line-break markup emitted by some CLIs before ReactMarkdown sees it.
+ * Normalize CLI line breaks and protect native file citations before Markdown
+ * interprets Windows backslashes or punctuation inside the filename.
  * Fenced and indented code are left byte-for-byte intact so code examples that
  * intentionally contain a <br> tag remain copyable.
  */
 export function normalizeAssistantMarkdown(text: string): string {
   const normalized = text.replace(/\r\n?/g, "\n");
+  if (!normalized.includes(":codex-file-citation") && !/<br\s*\/?>|&lt;br\s*\/?&gt;/i.test(normalized)) return normalized;
   const lines = normalized.split("\n");
-  let fence: { marker: "`" | "~"; length: number } | undefined;
+  // Use the same CommonMark parser underlying ReactMarkdown, rather than
+  // approximating nested fences, reference links and code spans with regexes.
+  const ranges = protectedMarkdownRanges(normalized);
+  const state = { index: 0 };
+  const markerLines = new Set<number>();
+  let offset = 0;
 
-  return lines.map((line, index) => {
-    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      const closes = fenceMatch
-        && fenceMatch[1]![0] === fence.marker
-        && fenceMatch[1]!.length >= fence.length;
-      if (closes) fence = undefined;
-      return line;
+  const rendered = lines.map((line, index) => {
+    const marker = /\[cite\][ \t]*$/.exec(line);
+    if (marker && !ranges.some((range) => range.start < offset + line.length && range.end > offset + marker.index)) {
+      markerLines.add(index);
     }
-    if (fenceMatch) {
-      fence = { marker: fenceMatch[1]![0] as "`" | "~", length: fenceMatch[1]!.length };
-      return line;
-    }
-    if (/^(?: {4}|\t)/.test(line)) return line;
     // A hard line break inside a GFM table row starts a new row. AGY uses
     // <br> for multi-line cells, so keep that content on the same row.
     const nextLine = lines[index + 1] || "";
     const tableRow = /^\s*\|/.test(line) && (/\|\s*$/.test(line) || /^\s*\|?\s*:?-{3,}/.test(nextLine));
-    return tableRow
-      ? line.replace(BREAK_TAG_PATTERN, " · ")
-      : replaceBreakTagsOutsideInlineCode(line);
+    const result = normalizeProseLine(line, offset, ranges, state, tableRow ? " · " : "  \n");
+    offset += line.length + 1;
+    return result;
+  });
+  // Remove only a marker immediately preceding a successfully parsed citation.
+  // It may occupy its own paragraph; unrelated [cite] text must stay visible.
+  return rendered.map((line, index) => {
+    if (!markerLines.has(index)) return line;
+    let next = index + 1;
+    while (next < rendered.length && !rendered[next]!.trim()) next += 1;
+    if (/^\s*\[file\]\(#anytimevibe-file-citation\?/.test(rendered[next] || "")) {
+      return line.replace(/\[cite\][ \t]*$/, "");
+    }
+    return line;
   }).join("\n");
 }
 

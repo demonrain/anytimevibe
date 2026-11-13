@@ -59,6 +59,8 @@ import { api, websocketUrl } from "./api";
 import { useI18n } from "./i18n/I18nProvider";
 import { TaskDirectoryPicker } from "./TaskDirectoryPicker";
 import { MermaidDiagram, normalizeAssistantMarkdown } from "./markdown-display";
+import { FileCitationCard, fileCitationFromHref } from "./file-citation";
+import { copyText } from "./clipboard";
 import { buildSyncReplayUrl, startLiveSync } from "./sync-replay";
 import {
   ClientUpdateNotice,
@@ -1257,31 +1259,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 
   const copy = async () => {
     const text = childrenToPlainText(children);
-    let success = false;
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        success = true;
-      }
-    } catch {
-      // Clipboard API can be unavailable on non-secure origins or denied by the browser.
-    }
-
-    if (!success && typeof document !== "undefined") {
-      const textarea = document.createElement("textarea");
-      textarea.value = text;
-      textarea.setAttribute("readonly", "");
-      textarea.style.position = "fixed";
-      textarea.style.opacity = "0";
-      document.body.appendChild(textarea);
-      textarea.select();
-      try {
-        success = document.execCommand("copy");
-      } finally {
-        textarea.remove();
-      }
-    }
-
+    const success = await copyText(text);
     if (success) {
       setCopied(true);
       if (typeof window !== "undefined") window.setTimeout(() => setCopied(false), 1600);
@@ -1314,6 +1292,8 @@ function singleMarkdownChild(children: ReactNode): ReactNode {
 const MARKDOWN_COMPONENTS: any = {
   a: ({ href, children }: { href?: string; children?: ReactNode }) => {
     const rawHref = String(href ?? "").trim();
+    const fileCitation = fileCitationFromHref(rawHref);
+    if (fileCitation) return <FileCitationCard {...fileCitation} />;
     const label = childrenToPlainText(children).trim();
     // Local path as href, or link text that is clearly a filesystem path with a bad/relative href.
     if (
@@ -1361,9 +1341,10 @@ const MARKDOWN_COMPONENTS: any = {
 const AssistantMessageCard = memo(function AssistantMessageCard({ label, text }: { label: string; text: string }) {
   const { locale } = useI18n();
   // Sanitize once per text change; memo keeps markdown parse off the composer keystroke path.
+  const source = useMemo(() => sanitizeDisplayText(text), [text]);
   const clean = useMemo(
-    () => normalizeAssistantMarkdown(sanitizeDisplayText(text)),
-    [text]
+    () => normalizeAssistantMarkdown(source),
+    [source]
   );
   const [mode, setMode] = useState<"preview" | "source">("preview");
   return (
@@ -1388,7 +1369,7 @@ const AssistantMessageCard = memo(function AssistantMessageCard({ label, text }:
         </div>
       </div>
       {mode === "source" ? (
-        <pre className="message-source">{clean}</pre>
+        <pre className="message-source">{source}</pre>
       ) : (
         <div className="message-markdown">
           <ReactMarkdown

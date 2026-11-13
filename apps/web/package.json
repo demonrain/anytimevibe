@@ -13,6 +13,7 @@
     "@anytimevibe/protocol": "workspace:*",
     "@vitejs/plugin-react": "^4.5.2",
     "mermaid": "^11.17.2",
+    "mdast-util-from-markdown": "^2.0.3",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",

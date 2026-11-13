@@ -48,6 +48,126 @@ function deltaEvent(delta: string, itemId = "native-message", threadId = "thread
 }
 
 describe("assistant stream display", () => {
+  it.each([
+    ['X:\\项目 文件\\患者资料.docx', '患者资料.docx'],
+    ['H:/git/outputs/报告.pdf', '报告.pdf'],
+    ['/Users/demo/导出/report.png', 'report.png'],
+    ['/home/demo/output.xlsx', 'output.xlsx'],
+    ['\\\\server\\share\\report.docx', 'report.docx']
+  ])("renders a file citation as a non-navigating file card: %s", (path, name) => {
+    const html = renderStream([{
+      id: "assistant:turn-1:file", role: "assistant",
+      text: `[cite]\n:codex-file-citation{path="${path}" purpose="output"}`
+    }]);
+    expect(html).toContain('class="md-file-citation"');
+    expect(html).toContain(name);
+    expect(html).toContain(path);
+    expect(html).toContain('aria-label="复制文件路径"');
+    expect(html).not.toContain(":codex-file-citation");
+    expect(html).not.toContain("[cite]");
+    expect(html).not.toContain("href=");
+  });
+
+  it("only removes cite markers attached to valid citations and keeps surrounding prose", () => {
+    const html = renderStream([{
+      id: "assistant:turn-1:files", role: "assistant",
+      text: '前文 [cite]\n\n[cite]\n\n:codex-file-citation{purpose=\'source\' path=\'/tmp/source.ts\' page_number="2"}\n\n后文 [cite]\n:codex-file-citation{path="/tmp/result.pdf" purpose="output"}'
+    }]);
+    expect(html.match(/class="md-file-citation"/g)).toHaveLength(2);
+    expect(html).toContain("前文 [cite]");
+    expect(html).toContain("后文");
+    expect(html.match(/\[cite\]/g)).toHaveLength(1);
+    expect(html).toContain("参考文件");
+    expect(html).toContain("输出文件");
+  });
+
+  it.each([
+    '`[cite] :codex-file-citation{path="X:\\demo\\file.docx" purpose="output"}`',
+    '```text\n[cite]\n:codex-file-citation{path="/tmp/file.docx" purpose="output"}\n```',
+    '    :codex-file-citation{path="/tmp/file.docx" purpose="output"}',
+    '>     :codex-file-citation{path="/tmp/file.docx" purpose="output"}',
+    '```text\n```not-close\n:codex-file-citation{path="/tmp/file.docx" purpose="output"}\n```',
+    '[示例 :codex-file-citation{path="/tmp/file.docx" purpose="output"}](https://example.com)',
+    '[示例 :codex-file-citation{path="/tmp/file.docx" purpose="output"}][ref]\n\n[ref]: https://example.com',
+    '[示例 [嵌套] :codex-file-citation{path="/tmp/file.docx" purpose="output"}](https://example.com)'
+  ])("preserves literal citations in code and existing links: %s", (text) => {
+    const html = renderStream([{ id: "assistant:turn-1:literal", role: "assistant", text }]);
+    expect(html).not.toContain('class="md-file-citation"');
+    expect(html).toContain(":codex-file-citation");
+  });
+
+  it.each([
+    ':codex-file-citation{path="/tmp/unfinished',
+    ':codex-file-citation{purpose="output"}',
+    ':codex-file-citation{path="javascript:alert(1)" purpose="output"}',
+    ':codex-file-citation{path="https://example.com/file" purpose="output"}',
+    ':codex-file-citation{path="/tmp/a" path="/tmp/b"}',
+    ':codex-file-citation{path="/tmp/a" invalid}'
+  ])("preserves malformed or non-local file citations: %s", (text) => {
+    const html = renderStream([{ id: "assistant:turn-1:invalid", role: "assistant", text: `[cite]\n${text}` }]);
+    expect(html).not.toContain('class="md-file-citation"');
+    expect(html).toContain(":codex-file-citation");
+    expect(html).toContain("[cite]");
+  });
+
+  it("renders special filename characters as text without interpreting HTML or Markdown", () => {
+    const html = renderStream([{
+      id: "assistant:turn-1:escaped", role: "assistant",
+      text: ':codex-file-citation{path="/tmp/{draft}/report <img onerror=alert(1)>.docx" purpose="output"}'
+    }]);
+    expect(html).toContain('class="md-file-citation"');
+    expect(html).toContain("report &lt;img onerror=alert(1)&gt;.docx");
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("href=");
+  });
+
+  it("keeps citation examples inside multiline inline code", () => {
+    const html = renderStream([{
+      id: "assistant:turn-1:multiline-code", role: "assistant",
+      text: '`example\n:codex-file-citation{path="/tmp/report.docx" purpose="output"}\nend`'
+    }]);
+    expect(html).not.toContain('class="md-file-citation"');
+    expect(html).toContain(":codex-file-citation");
+  });
+
+  it("does not let an unmatched backtick suppress a subsequent real citation", () => {
+    const html = renderStream([{
+      id: "assistant:turn-1:unmatched", role: "assistant",
+      text: 'Use the ` symbol then download\n:codex-file-citation{path="/tmp/file.docx" purpose="output"}'
+    }]);
+    expect(html).toContain('class="md-file-citation"');
+  });
+
+  it("does not end an inline code span with a different number of backticks", () => {
+    const html = renderStream([{
+      id: "assistant:turn-1:backticks", role: "assistant",
+      text: '`example `` :codex-file-citation{path="/tmp/example.docx" purpose="output"}`'
+    }]);
+    expect(html).toContain(":codex-file-citation");
+    expect(html).not.toContain("#anytimevibe-file-citation");
+  });
+
+  it.each([
+    '> ```text\n> :codex-file-citation{path="/tmp/example.docx" purpose="output"}\n> ```',
+    '- ```text\n  :codex-file-citation{path="/tmp/example.docx" purpose="output"}\n  ```',
+    '> ~~~text\n> :codex-file-citation{path="/tmp/example.docx" purpose="output"}\n> ~~~',
+    '- ~~~text\n  :codex-file-citation{path="/tmp/example.docx" purpose="output"}\n  ~~~'
+  ])("keeps citations in nested code fences unchanged: %s", (text) => {
+    const html = renderStream([{ id: "assistant:turn-1:nested-code", role: "assistant", text }]);
+    expect(html).not.toContain('class="md-file-citation"');
+    expect(html).toContain(":codex-file-citation");
+    expect(html).not.toContain("#anytimevibe-file-citation");
+  });
+
+  it("does not modify break-tag characters inside a cited filename in a table", () => {
+    const html = renderStream([{
+      id: "assistant:turn-1:file-table", role: "assistant",
+      text: '| 文件 |\n| --- |\n| :codex-file-citation{path="/tmp/a<br>b.md" purpose="output"} |'
+    }]);
+    expect(html).toContain('class="md-file-citation"');
+    expect(html).toContain("/tmp/a&lt;br&gt;b.md");
+  });
+
   it("keeps AGY line breaks inside GFM table cells", () => {
     const normalized = normalizeAssistantMarkdown("| 路线 | 说明 |\n| --- | --- |\n| 南京<br>山谷庄园 | 慢度假 |");
     expect(normalized).toContain("| 南京 · 山谷庄园 | 慢度假 |");

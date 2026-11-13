@@ -1022,6 +1022,35 @@ button.version-chip:disabled { cursor: default; }
   font-weight: inherit;
   text-decoration: none;
 }
+.message-markdown .md-file-citation {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 12px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 620px;
+  margin: .3em 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(245,247,243,.8);
+  color: var(--ink);
+  vertical-align: middle;
+  text-align: left;
+}
+.md-file-citation-info { display: flex; flex: 1; flex-direction: column; min-width: 0; gap: 4px; }
+.md-file-citation-kind { color: var(--moss); font-size: 11px; font-weight: 750; }
+.md-file-citation-name { font-weight: 750; overflow-wrap: anywhere; }
+.md-file-citation-path { font: 11px/1.5 "Cascadia Code", Consolas, monospace; overflow-wrap: anywhere; user-select: text; }
+.md-file-citation-hint, .md-file-citation-status { color: #687168; font-size: 11px; line-height: 1.5; }
+.md-file-citation-status:empty { display: none; }
+.md-file-citation-copy { flex-shrink: 0; border: 1px solid rgba(45,118,83,.28); border-radius: 8px; padding: 8px 10px; min-height: 36px; background: #fffdf8; color: var(--moss); font-size: 11px; font-weight: 750; cursor: pointer; }
+.md-file-citation-copy:hover, .md-file-citation-copy:focus-visible { background: var(--moss); color: white; }
+@media (max-width: 480px) {
+  .message-markdown .md-file-citation { flex-wrap: wrap; gap: 8px; }
+  .md-file-citation-info { flex-basis: 100%; }
+  .md-file-citation-copy { min-height: 40px; }
+}
 .message-markdown .md-table-wrap { max-width: 100%; margin: 0 0 .65em; overflow-x: auto; overscroll-behavior-inline: contain; }
 .message-markdown table { border-collapse: collapse; width: 100%; min-width: 520px; margin: 0; font-size: 12px; table-layout: auto; }
 .message-markdown th, .message-markdown td {
