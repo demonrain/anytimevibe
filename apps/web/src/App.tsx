@@ -55,7 +55,7 @@ import {
   type Workspace,
   PRODUCT_VERSION
 } from "@anytimevibe/protocol";
-import { api, websocketUrl } from "./api";
+import { api, isApiConnectionError, retryApiRequest, websocketUrl } from "./api";
 import { useI18n } from "./i18n/I18nProvider";
 import { TaskDirectoryPicker } from "./TaskDirectoryPicker";
 import { MermaidDiagram, normalizeAssistantMarkdown } from "./markdown-display";
@@ -2863,13 +2863,29 @@ export function App() {
   }
 
   useEffect(() => {
-    api<Health>("/api/health").then(async (value) => {
-      setHealth(value);
-      if (!value.needsSetup) {
-        const session = await api<{ user: User }>("/api/auth/session").catch(() => null);
-        if (session) setUser(session.user);
+    let active = true;
+    let retryTimer: number | null = null;
+    const loadHealth = async () => {
+      try {
+        const value = await retryApiRequest(() => api<Health>("/api/health"), { attempts: 3, delayMs: 700 });
+        if (!active) return;
+        setHealth(value);
+        setError((current) => isApiConnectionError(current) ? "" : current);
+        if (!value.needsSetup) {
+          const session = await api<{ user: User }>("/api/auth/session").catch(() => null);
+          if (active && session) setUser(session.user);
+        }
+      } catch (loadError) {
+        if (!active) return;
+        setError(loadError instanceof Error ? loadError.message : String(loadError));
+        retryTimer = window.setTimeout(() => { void loadHealth(); }, 5000);
       }
-    }).catch((loadError) => setError(loadError.message));
+    };
+    void loadHealth();
+    return () => {
+      active = false;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
   }, []);
 
   useEffect(() => {

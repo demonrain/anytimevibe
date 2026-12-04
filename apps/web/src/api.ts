@@ -21,6 +21,41 @@ const ERROR_LABELS: Record<string, string> = {
   internal_error: "服务器内部错误"
 };
 
+const LOCAL_DEVELOPMENT_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+export function isLocalDevelopment(): boolean {
+  return Boolean(import.meta.env?.DEV && typeof location !== "undefined" && LOCAL_DEVELOPMENT_HOSTS.has(location.hostname));
+}
+
+export function apiConnectionErrorMessage(localDevelopment = isLocalDevelopment()): string {
+  return localDevelopment
+    ? "无法连接服务器。本地请打开 http://127.0.0.1:4173，并确认已运行 pnpm dev:stack"
+    : "无法连接服务器，请检查网络连接后重试。";
+}
+
+export function isApiConnectionError(message: string): boolean {
+  return message === apiConnectionErrorMessage(true) || message === apiConnectionErrorMessage(false);
+}
+
+export async function retryApiRequest<T>(
+  request: () => Promise<T>,
+  options: { attempts?: number; delayMs?: number } = {}
+): Promise<T> {
+  const attempts = Math.max(1, options.attempts ?? 3);
+  const delayMs = Math.max(0, options.delayMs ?? 600);
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await request();
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts - 1) break;
+      if (delayMs > 0) await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
 function formatApiError(body: ApiErrorBody, status: number): string {
   if (typeof body.message === "string" && body.message.trim()) {
     return body.message.trim();
@@ -60,7 +95,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       headers
     });
   } catch {
-    throw new Error("无法连接服务器。本地请打开 http://127.0.0.1:4173，并确认已运行 pnpm dev:stack");
+    throw new Error(apiConnectionErrorMessage());
   }
   const body = (await response.json().catch(() => ({}))) as ApiErrorBody;
   if (!response.ok) throw new Error(formatApiError(body, response.status));
