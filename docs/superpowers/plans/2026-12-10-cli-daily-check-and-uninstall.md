@@ -64,4 +64,4 @@ Interface: existing maintenance request action gains `uninstall`; confirmation d
 - Protocol/agent/relay/Web type checks passed; agent and Web production builds passed.
 - Web retains the existing large-chunk warnings; `git diff --check` passed.
 - Daily results as well as timestamps are cached to retain version badges across restarts.
-- At the implementation checkpoint all changes remained local and uncommitted; no actual installed CLI was uninstalled. The user subsequently authorized commit, push and client release as v0.5.36.
+- At the implementation checkpoint all changes remained local and uncommitted; no actual installed CLI was uninstalled. The user subsequently authorized commit, push and client release. The v0.5.36 build was canceled to align the shared product version; the final release version is v0.5.37.
