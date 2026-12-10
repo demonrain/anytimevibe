@@ -15,6 +15,10 @@ function fixture() {
     effects.push("install");
     engines = [{ engine: "pi", ready: true, version: "1.1.0", latestVersion: "1.1.0" }];
   };
+  let uninstall: () => Promise<void> = async () => {
+    effects.push("uninstall");
+    engines = [{ engine: "pi", ready: false }];
+  };
   const manager = new EngineMaintenance({
     busyEngines: () => externalBusy,
     installedEngine: (engine) => engines.find((item) => item.engine === engine),
@@ -22,6 +26,7 @@ function fixture() {
     prepareUpdate: async () => { effects.push("prepare"); },
     upgrade: async (_engine, _version, onOutput) => { onOutput("download complete"); await upgrade(); },
     install: async (_engine, onOutput) => { onOutput("install complete"); await install(); },
+    uninstall: async () => { await uninstall(); },
     installRuntime: async () => "22.0.0",
     reload: async () => { effects.push("reload"); },
     syncModels: async () => { effects.push("sync"); },
@@ -31,6 +36,7 @@ function fixture() {
     manager, externalBusy, phases, effects,
     setUpgrade: (value: () => Promise<void>) => { upgrade = value; },
     setInstall: (value: () => Promise<void>) => { install = value; },
+    setUninstall: (value: () => Promise<void>) => { uninstall = value; },
     setEngines: (value: CliEngineInfo[]) => { engines = value; }
   };
 }
@@ -38,8 +44,54 @@ function fixture() {
 const update = () => ({ type: "host.engine.update" as const, commandId: crypto.randomUUID(), cliEngine: "pi" as const });
 const installCommand = () => ({ type: "host.engine.install" as const, commandId: crypto.randomUUID(), cliEngine: "pi" as const });
 const runtimeInstall = () => ({ type: "host.runtime.install" as const, commandId: crypto.randomUUID() });
+const uninstallCommand = () => ({ type: "host.engine.uninstall" as const, commandId: crypto.randomUUID(), cliEngine: "pi" as const, confirmed: true as const });
 
 describe("engine maintenance", () => {
+  it("uninstalls, verifies absence and synchronizes the catalog", async () => {
+    const f = fixture();
+    await f.manager.execute(uninstallCommand());
+    expect(f.effects).toEqual(["uninstall", "detect", "sync"]);
+    expect(f.manager.operation).toMatchObject({ action: "uninstall", phase: "completed" });
+    expect(f.manager.busy).toBe(false);
+  });
+
+  it.each(["task", "reservation"])("rejects uninstall with a real %s blocker", async (kind) => {
+    const f = fixture();
+    const release = kind === "reservation" ? f.manager.reserveRun("pi") : () => {};
+    if (kind === "task") f.externalBusy.push("pi");
+    try { await expect(f.manager.execute(uninstallCommand())).rejects.toThrow(/运行/); } finally { release(); }
+    expect(f.effects).toEqual([]);
+  });
+
+  it("holds the uninstall lock and rejects another maintenance operation", async () => {
+    const f = fixture();
+    let finish!: () => void;
+    let entered!: () => void;
+    const ready = new Promise<void>((resolve) => { entered = resolve; });
+    f.setUninstall(async () => { entered(); await new Promise<void>((resolve) => { finish = resolve; }); f.setEngines([]); });
+    const running = f.manager.execute(uninstallCommand());
+    try {
+      await ready;
+      expect(f.manager.isUpdating("pi")).toBe(true);
+      expect(() => f.manager.reserveRun("pi")).toThrow();
+      await expect(f.manager.execute(update())).rejects.toThrow(/正在/);
+      const release = f.manager.reserveRun("claude"); release();
+    } finally { finish(); await running; }
+  });
+
+  it("reports failure if another CLI copy remains on PATH", async () => {
+    const f = fixture(); f.setUninstall(async () => {});
+    await expect(f.manager.execute(uninstallCommand())).rejects.toThrow(/另一份|仍/);
+    expect(f.manager.operation?.phase).toBe("failed");
+    expect(f.manager.busy).toBe(false);
+  });
+
+  it("retains errors from unsupported sources and refreshes actual state", async () => {
+    const f = fixture(); f.setUninstall(async () => { throw new Error("请手动卸载"); });
+    await expect(f.manager.execute(uninstallCommand())).rejects.toThrow("请手动卸载");
+    expect(f.effects).toEqual(["detect", "sync"]);
+    expect(f.manager.busy).toBe(false);
+  });
   it("installs the Node.js runtime as a separate maintenance operation", async () => {
     const f = fixture();
     await f.manager.execute(runtimeInstall());

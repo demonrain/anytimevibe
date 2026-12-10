@@ -75,6 +75,8 @@ import { enrichEnginesWithLatestVersions, clearEngineLatestCache } from "./cli/e
 import { isUpdateAvailable, normalizeVersionLabel } from "./cli/version-compare";
 import { EngineMaintenance, sanitizeEngineMaintenanceDetail } from "./cli/engine-maintenance";
 import { buildEngineUpgradeSteps, resolveNpmEnginePrefix, resolvePiManagedInstallRoot } from "./cli/engine-upgrade";
+import { buildEngineUninstallSteps } from "./cli/engine-uninstall";
+import { DailyUpdateCheck } from "./cli/daily-update-check";
 import { buildEngineInstallSteps } from "./cli/engine-install";
 import { nodeRuntimeArchiveName, nodeRuntimeAsset, parseNodeRuntimeChecksum } from "./cli/node-runtime-install";
 import { execFileWithTreeKill } from "./cli/exec-file-tree-kill";
@@ -149,6 +151,8 @@ type AgentConfig = {
   /** Undelivered push hints, flushed to the relay on reconnect. */
   pendingPushHints?: PendingPushHint[];
   clientUpdateIntent?: ClientUpdateIntent;
+  dailyUpdateChecks?: Record<string, number>;
+  dailyUpdateVersions?: { client?: string; engines?: Partial<Record<CliEngine, string>> };
 };
 
 type PublicState = {
@@ -860,6 +864,7 @@ async function publishTurnQueueUpdated(threadId: string): Promise<void> {
     threadId,
     items: list.map((item) => ({ commandId: item.commandId, prompt: item.prompt }))
   }, true).catch(() => undefined);
+  scheduleEngineBusyStatus();
 }
 
 async function enqueueTurnStart(command: Extract<ClientCommand, { type: "turn.start" }>): Promise<void> {
@@ -5964,6 +5969,7 @@ async function handleCommand(command: ClientCommand): Promise<void> {
   } finally {
     releaseEngine?.();
     releaseClient?.();
+    if (releaseEngine) scheduleEngineBusyStatus();
   }
 }
 
@@ -6055,6 +6061,7 @@ async function handleCommandImpl(command: ClientCommand): Promise<void> {
   } finally {
     release?.();
     if (reservesClient) clientOperations--;
+    if (engine) scheduleEngineBusyStatus();
   }
 }
 
@@ -6071,7 +6078,7 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
     }
     return;
   }
-  if (command.type === "host.runtime.install" || command.type === "host.engine.install" || command.type === "host.engine.update" || command.type === "host.engine.refresh") {
+  if (command.type === "host.runtime.install" || command.type === "host.engine.install" || command.type === "host.engine.update" || command.type === "host.engine.refresh" || command.type === "host.engine.uninstall") {
     try {
       await getEngineMaintenance().execute(command);
     } catch (error) {
@@ -6126,7 +6133,11 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
   }
   // host.refresh: status + re-import local Claude/Grok/Cursor sessions for web list.
   if (command.type === "host.refresh") {
-    if (clientUpdateController?.applying) {
+    if (command.statusOnly || clientUpdateController?.applying) {
+      updateState({ engineManagement: {
+        supported: true, busyEngines: engineMaintenanceInstance?.busyEngines() ?? busyCodingEngines(),
+        ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
+      } });
       await publishHostStatus({ refresh: false });
       return;
     }
@@ -6890,7 +6901,12 @@ async function handleCodexMessage(message: Record<string, any>): Promise<void> {
   });
   codexMessageChains.set(threadId, work);
   try { await work; }
-  finally { if (codexMessageChains.get(threadId) === work) codexMessageChains.delete(threadId); }
+  finally {
+    if (codexMessageChains.get(threadId) === work) codexMessageChains.delete(threadId);
+    if (["turn/started", "turn/completed", "thread/closed", "thread/status/changed"].includes(String(message.method))) {
+      scheduleEngineBusyStatus();
+    }
+  }
 }
 
 async function handleCodexMessageBody(message: Record<string, any>, generation = codexMessageGeneration): Promise<void> {
@@ -7501,11 +7517,12 @@ async function refreshAvailableEngines(options: {
     : detectedEngines.map((item) => {
         // Preserve previously discovered latest/update flags across non-check refreshes.
         const previous = publicState.availableEngines.find((engine) => engine.engine === item.engine);
-        if (!previous?.latestVersion) return item;
+        const latestVersion = previous?.latestVersion ?? config.dailyUpdateVersions?.engines?.[item.engine];
+        if (!latestVersion) return item;
         return {
           ...item,
-          latestVersion: previous.latestVersion,
-          updateAvailable: isUpdateAvailable(normalizeVersionLabel(item.version), previous.latestVersion)
+          latestVersion,
+          updateAvailable: item.ready && isUpdateAvailable(normalizeVersionLabel(item.version), latestVersion)
         };
       });
   updateState({
@@ -7520,6 +7537,23 @@ async function refreshAvailableEngines(options: {
   });
 }
 
+/** Network metadata only: never start model probes, change binaries, or replace runtime readiness. */
+async function checkInstalledEngineUpdates(): Promise<void | false> {
+  await refreshAgentUpdateNetwork();
+  const snapshot = publicState.availableEngines.filter((item) => item.ready).map((item) => ({
+    engine: item.engine, ready: item.ready, ...(item.version ? { version: item.version } : {})
+  }));
+  const checked = await enrichEnginesWithLatestVersions(snapshot, { force: true });
+  updateState({ availableEngines: publicState.availableEngines.map((item) => {
+    const latest = checked.find((result) => result.engine === item.engine)?.latestVersion;
+    if (!item.ready || !latest) return item;
+    return { ...item, latestVersion: latest, updateAvailable: isUpdateAvailable(normalizeVersionLabel(item.version), latest) };
+  }) });
+  await publishHostStatus({ refresh: false });
+  // Missing live results are not a successful daily check; retain old badges and retry later.
+  if (checked.some((item) => !item.latestVersion)) return false;
+}
+
 /** Last quota sample from host.quota.refresh (attached to subsequent host.status). */
 let lastEngineQuotas: EngineQuota[] = [];
 
@@ -7531,6 +7565,22 @@ async function refreshEngineQuotas(filter?: CliEngine): Promise<EngineQuota[]> {
   });
   lastEngineQuotas = quotas;
   return quotas;
+}
+
+let engineBusyStatusTimer: NodeJS.Timeout | null = null;
+
+/** Coalesce nested run-reservation releases and sample only after their finally blocks. */
+function scheduleEngineBusyStatus(): void {
+  if (engineBusyStatusTimer) return;
+  engineBusyStatusTimer = setTimeout(() => {
+    engineBusyStatusTimer = null;
+    updateState({ engineManagement: {
+      supported: true, busyEngines: engineMaintenanceInstance?.busyEngines() ?? busyCodingEngines(),
+      ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
+    } });
+    void publishHostStatus({ refresh: false }).catch(handleError);
+  }, 100);
+  engineBusyStatusTimer.unref?.();
 }
 
 async function publishHostStatus(options: { refresh?: boolean } = {}): Promise<void> {
@@ -7552,6 +7602,7 @@ async function publishHostStatus(options: { refresh?: boolean } = {}): Promise<v
     engineCapabilities: publicState.engineCapabilities,
     engineManagement: {
       supported: true,
+      uninstallSupported: true,
       busyEngines: engineMaintenanceInstance?.busyEngines() ?? [],
       ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
     },
@@ -7977,6 +8028,28 @@ function getEngineMaintenance(): EngineMaintenance {
     install: async (engine, onOutput) => {
       await executeEngineInstall(engine, onOutput);
     },
+    uninstall: async (engine, onOutput) => {
+      const target = await resolveEngineUpgradeTarget(engine, undefined);
+      // Resolve and validate ownership before stopping any idle native process.
+      const steps = buildEngineUninstallSteps(target);
+      if (engine === "codex") {
+        pendingCodexAppServerReload = null;
+        await stopCodexAppServer({ intentional: true });
+      }
+      const proxy = await collectLocalProxyEnv();
+      const env = mergeProxyIntoEnv({ ...process.env }, proxy);
+      for (const step of steps) {
+        const redactor = createEngineUpdateOutputRedactor(onOutput);
+        try {
+          await execFileWithTreeKill(step.command, step.args, {
+            timeoutMs: 5 * 60_000, env, cwd: os.homedir(), maxBuffer: 256_000, onOutput: redactor.write
+          });
+        } finally { redactor.flush(); }
+      }
+      clearEngineBinaryCache();
+      clearCodexDebugModelsCache();
+      updateState({ engineCapabilities: publicState.engineCapabilities.filter((item) => item.engine !== engine) });
+    },
     installRuntime: async (onOutput) => {
       return installNodeRuntime(onOutput);
     },
@@ -7987,6 +8060,11 @@ function getEngineMaintenance(): EngineMaintenance {
     syncModels: async (engine) => {
       clearCodexDebugModelsCache();
       clearEngineBinaryCache();
+      if (engine && !publicState.availableEngines.find((item) => item.engine === engine)?.ready) {
+        updateState({ engineCapabilities: publicState.engineCapabilities.filter((item) => item.engine !== engine) });
+        await publishHostStatus({ refresh: false });
+        return;
+      }
       await refreshAvailableEngines(engine ? { engine, forceModels: true } : { forceModels: true });
       await publishHostStatus({ refresh: false });
     },
@@ -9414,7 +9492,7 @@ function registerUpdateListeners(): void {
       update: {
         status: "available",
         version,
-        message: "发现新版本，正在准备下载…"
+        message: "发现新版本，可手动升级。"
       }
     });
   });
@@ -9573,10 +9651,24 @@ async function applyLocalProxyToElectronSessions(mode: "auto" | "direct" = "auto
   logInfo("更新检查已启用本机代理", proxyConfig.proxyRules);
 }
 
-async function checkForAgentUpdate(): Promise<void> {
+function restoreDailyClientUpdateNotice(): void {
+  const version = config.dailyUpdateVersions?.client;
+  if (!version || compareSemverLike(version, agentAppVersion()) <= 0
+    || !["idle", "available"].includes(publicState.update.status)) return;
+  updateState({ update: { status: "available", version,
+    message: `上次检查发现新版本 v${version}，可手动升级；后台将按计划重新检查。` } });
+}
+
+async function checkForAgentUpdate(options: { download?: boolean } = {}): Promise<void> {
   if (clientUpdateController?.applying) return;
-  if (updateCheckInFlight) return updateCheckInFlight;
+  if (updateCheckInFlight) {
+    await updateCheckInFlight;
+    if (options.download === false || pendingDownloadedUpdateFile) return;
+    // An explicit upgrade arriving during a notice-only check still needs its download.
+    return checkForAgentUpdate(options);
+  }
   if (publicState.update.status === "downloading") return;
+  if (options.download === false && ["ready", "waiting", "installing"].includes(publicState.update.status)) return;
   updateCheckInFlight = (async () => {
     if (!app.isPackaged) {
       updateState({ update: { status: "idle", message: "开发模式不检查更新" } });
@@ -9657,6 +9749,11 @@ async function checkForAgentUpdate(): Promise<void> {
           message: `更新已下载完成（v${remoteVersion}，当前 v${localVersion}）`
         }
       });
+      return;
+    }
+    if (options.download === false) {
+      updateState({ update: { status: "available", version: remoteVersion,
+        message: `发现新版本 v${remoteVersion}（当前 v${localVersion}），可在客户端或 Web 端手动升级。` } });
       return;
     }
     if (pendingDownloadedVersion && compareSemverLike(remoteVersion, pendingDownloadedVersion) > 0) {
@@ -10005,6 +10102,7 @@ app.whenReady().then(async () => {
   await initAgentLogFile(app.getPath("userData"));
   updateState({ cliEngine: taskStore.getDefaultEngine(), agentVersion: agentAppVersion() });
   await initializeClientUpdate();
+  restoreDailyClientUpdateNotice();
   registerIpc();
   if (process.platform === "darwin") {
     Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: "appMenu" }]));
@@ -10022,11 +10120,30 @@ app.whenReady().then(async () => {
   if (hideWindowForUpdateRestart && process.platform === "darwin") app.dock?.hide();
   setInterval(() => void publishActiveTurnHeartbeats(), 15_000).unref();
   startEngineCredentialAndCatalogWatch();
-  // Defer update check so first paint / IPC is never delayed by network download.
-  setTimeout(() => {
-    void checkForAgentUpdate().catch((error) => updateState({ update: { status: "error", message: error.message } }));
-  }, 1500);
-  setInterval(() => void checkForAgentUpdate().catch(() => undefined), 6 * 60 * 60 * 1000).unref();
+  // Persist successes across restarts. A short tick also catches up after sleep/offline periods.
+  const dailyUpdates = new DailyUpdateCheck({
+    now: Date.now,
+    allowed: () => Boolean(config.relayUrl && publicState.environmentReady
+      && !quitting && !installingUpdate && !clientUpdateController?.applying && !engineMaintenanceInstance?.busy),
+    lastChecked: config.dailyUpdateChecks ?? {},
+    checks: {
+      client: async () => {
+        if (!app.isPackaged || updateCheckInFlight || ["downloading", "ready", "waiting", "installing"].includes(publicState.update.status)) return false;
+        await checkForAgentUpdate({ download: false });
+      },
+      engines: checkInstalledEngineUpdates
+    },
+    save: async (state) => {
+      config.dailyUpdateChecks = state;
+      config.dailyUpdateVersions = {
+        ...config.dailyUpdateVersions,
+        ...(publicState.update.version ? { client: publicState.update.version } : {}),
+        engines: Object.fromEntries(publicState.availableEngines.flatMap((item) => item.latestVersion ? [[item.engine, item.latestVersion]] : []))
+      };
+      await saveConfig();
+    }
+  });
+  setInterval(() => void dailyUpdates.tick(), 15 * 60 * 1000).unref();
 
   const paired = Boolean(config.hostId && config.encryptedAgentToken && config.encryptedSyncKey);
   updateState({
@@ -10071,7 +10188,7 @@ app.whenReady().then(async () => {
       await applyLoginPathToProcessBounded();
       const environment = await detectEnvironment();
       updateState({ environment, codexVersion: environment.codexVersion || codexVersion });
-      await refreshAvailableEngines({ checkUpdates: true }).catch(() => undefined);
+      await refreshAvailableEngines().catch(() => undefined);
       const availableEngines = publicState.availableEngines;
       const ready = anyCodingEngineReady(environment, availableEngines);
       const readyLabels = availableEngines
@@ -10110,6 +10227,7 @@ app.whenReady().then(async () => {
       updateState({ environmentReady: true, agentVersion: agentAppVersion() });
     } finally {
       clearTimeout(bootUnblock);
+      void dailyUpdates.tick();
     }
   })();
 });

@@ -54,7 +54,7 @@ function fixture() {
     finishLocalActivity: () => {}, flushRemoteDeltas: async () => {}, publishTaskDiff: async () => {},
     publishThread: async (threadId: string) => { events.push({ type: "thread.snapshot", threadId }); },
     deleteLocalThread: async (threadId: string) => { deletedLocalThreadIds.push(threadId); },
-    scheduleDrainTurnQueue: () => {}, maybeReloadCodexAppServerWhenIdle: async () => {}, handleError: () => {},
+    scheduleDrainTurnQueue: () => {}, scheduleEngineBusyStatus: () => {}, maybeReloadCodexAppServerWhenIdle: async () => {}, handleError: () => {},
     updateState: (patch: object) => { Object.assign(publicState, patch); },
     publish: async (event: Record<string, any>) => { events.push(event); },
     logInfo: () => {}, logWarn: () => {},

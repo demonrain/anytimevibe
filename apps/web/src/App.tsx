@@ -676,7 +676,7 @@ type HostRuntime = {
 
 type EngineMaintenanceRequest = {
   commandId: string;
-  action: "install" | "runtime-install" | "update" | "refresh";
+  action: "install" | "runtime-install" | "update" | "refresh" | "uninstall";
   cliEngine?: CliEngine;
   state: "sending" | "waiting" | "running" | "completed" | "failed";
   error?: string;
@@ -3370,7 +3370,7 @@ export function App() {
     if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error(isClientUpdateCommand && locale === "en" ? "The live connection is not ready. Please reconnect and try again." : "实时连接尚未建立，请稍后重试。");
     const sequence = Number(localStorage.getItem(`command:${hostId}`) ?? 0) + 1;
     localStorage.setItem(`command:${hostId}`, String(sequence));
-    const isMaintenanceCommand = parsed.type === "host.runtime.install" || parsed.type === "host.engine.install" || parsed.type === "host.engine.update" || parsed.type === "host.engine.refresh";
+    const isMaintenanceCommand = parsed.type === "host.runtime.install" || parsed.type === "host.engine.install" || parsed.type === "host.engine.update" || parsed.type === "host.engine.refresh" || parsed.type === "host.engine.uninstall";
     if (isMaintenanceCommand) {
       const commandIds = maintenanceCommandIdsRef.current.get(hostId) ?? new Set<string>();
       commandIds.add(parsed.commandId);
@@ -3429,7 +3429,7 @@ export function App() {
     }
   }
 
-  async function sendEngineMaintenance(action: "install" | "update" | "refresh", cliEngine?: CliEngine): Promise<void> {
+  async function sendEngineMaintenance(action: "install" | "update" | "refresh" | "uninstall", cliEngine?: CliEngine): Promise<void> {
     if (!activeHost) return;
     const hostId = activeHost.id;
     const management = activeRuntime.engineManagement;
@@ -3450,7 +3450,8 @@ export function App() {
       }));
       return;
     }
-    if (action === "update" && cliEngine && !engineInfo?.ready) {
+    if (action === "uninstall" && management.uninstallSupported !== true) return;
+    if ((action === "update" || action === "uninstall") && cliEngine && !engineInfo?.ready) {
       setEngineMaintenanceRequests((current) => ({
         ...current,
         [hostId]: { commandId: randomUuid(), action, cliEngine, state: "failed", error: t("engineMaintenanceNoEngine") }
@@ -3458,7 +3459,7 @@ export function App() {
       return;
     }
     if (management.operation && !["completed", "failed"].includes(management.operation.phase)) return;
-    if ((action === "update" || action === "install") && cliEngine && management.busyEngines.includes(cliEngine)) {
+    if ((action === "update" || action === "install" || action === "uninstall") && cliEngine && management.busyEngines.includes(cliEngine)) {
       setEngineMaintenanceRequests((current) => ({
         ...current,
         [hostId]: { commandId: randomUuid(), action, cliEngine, state: "failed", error: t("engineBusy") }
@@ -3471,7 +3472,9 @@ export function App() {
       ...current,
       [hostId]: { commandId, action, ...(cliEngine ? { cliEngine } : {}), state: "sending" }
     }));
-    const command: ClientCommand = action === "install"
+    const command: ClientCommand = action === "uninstall"
+      ? { type: "host.engine.uninstall", commandId, cliEngine: cliEngine!, confirmed: true }
+      : action === "install"
       ? { type: "host.engine.install", commandId, cliEngine: cliEngine! }
       : action === "update"
       ? { type: "host.engine.update", commandId, cliEngine: cliEngine! }
@@ -3862,7 +3865,13 @@ export function App() {
                 disabled={!activeHost}
                 aria-label={t("engineMaintenance")}
                 title={t("engineMaintenance")}
-                onClick={() => setEngineManagementOpen(true)}
+                onClick={() => {
+                  setEngineManagementOpen(true);
+                  if (activeHost && activeRuntime.online === true) {
+                    void sendCommand(activeHost.id, { type: "host.refresh", commandId: randomUuid(), statusOnly: true })
+                      .catch((refreshError) => setError(refreshError.message));
+                  }
+                }}
               >{t("engineMaintenance")}</button>
               <button className="new-task" disabled={!activeHost || activeRuntime.online !== true} onClick={() => setComposerOpen(true)}>{t("newTask")}</button>
             </div>
@@ -3994,6 +4003,7 @@ export function App() {
       onAction={sendClientUpdate}
     />}
     {engineManagementOpen && activeHost && <EngineManagementDialog
+      key={activeHost.id}
       host={activeHost}
       online={activeRuntime.online === true}
       supported={activeRuntime.engineManagement?.supported === true}
@@ -4012,6 +4022,7 @@ export function App() {
       onInstall={(engine) => sendEngineMaintenance("install", engine)}
       onInstallRuntime={sendRuntimeInstall}
       onUpdate={(engine) => sendEngineMaintenance("update", engine)}
+      onUninstall={(engine) => sendEngineMaintenance("uninstall", engine)}
       onRefresh={(engine) => sendEngineMaintenance("refresh", engine)}
       onRefreshAll={() => sendEngineMaintenance("refresh")}
     />}
@@ -5500,7 +5511,7 @@ function DiffView({ diff }: { diff: string }) {
   );
 }
 
-function EngineManagementDialog({
+export function EngineManagementDialog({
   host,
   online,
   supported,
@@ -5515,6 +5526,7 @@ function EngineManagementDialog({
   onInstallRuntime,
   onInstall,
   onUpdate,
+  onUninstall,
   onRefresh,
   onRefreshAll
 }: {
@@ -5532,10 +5544,12 @@ function EngineManagementDialog({
   onInstallRuntime(): Promise<void> | void;
   onInstall(engine: CliEngine): Promise<void> | void;
   onUpdate(engine: CliEngine): Promise<void> | void;
+  onUninstall(engine: CliEngine): Promise<void> | void;
   onRefresh(engine: CliEngine): Promise<void> | void;
   onRefreshAll(): Promise<void> | void;
 }) {
   const { t } = useI18n();
+  const [uninstallEngine, setUninstallEngine] = useState<CliEngine | null>(null);
   const operation = management?.operation;
   const operationActive = Boolean(operation && !["completed", "failed"].includes(operation.phase));
   const requestActive = request?.state === "sending" || request?.state === "waiting" || request?.state === "running";
@@ -5550,6 +5564,7 @@ function EngineManagementDialog({
   const phaseLabel = (phase: NonNullable<EngineManagement["operation"]>["phase"]): string => {
     if (phase === "installing") return t("engineInstalling");
     if (phase === "updating") return t("engineUpdating");
+    if (phase === "uninstalling") return t("engineUninstalling");
     if (phase === "syncing") return t("engineSyncing");
     if (phase === "verifying") return t("engineVerifying");
     if (phase === "checking") return t("engineRefreshing");
@@ -5562,6 +5577,8 @@ function EngineManagementDialog({
       ? t("engineWaiting")
       : request?.state === "running" && request.action === "runtime-install"
         ? t("runtimeInstalling")
+      : request?.state === "running" && request.action === "uninstall"
+        ? t("engineUninstalling")
       : request?.state === "running" && request.action === "install"
         ? t("engineInstalling")
         : request?.state === "running" && request.action === "update"
@@ -5576,8 +5593,22 @@ function EngineManagementDialog({
       <p className="eyebrow">CLI / MODELS</p>
       <h2 id="engine-management-title">{t("engineMaintenanceTitle")}</h2>
       <p>{t("engineMaintenanceHint")} <strong>{host.name}</strong></p>
+      <p className="engine-management-help">{t("engineDailyCheckHint")}</p>
+      <p className="engine-management-help">{t("engineUninstallSupportHint")}</p>
       {!online && <div className="engine-management-notice warning">{t("engineMaintenanceOffline")}</div>}
       {online && !supported && <div className="engine-management-notice warning">{t("engineMaintenanceUnsupported")}</div>}
+      {uninstallEngine && <EngineUninstallConfirmation
+        hostName={host.name} engine={uninstallEngine}
+        disabled={!online || management?.uninstallSupported !== true || globalBusy
+          || management.busyEngines.includes(uninstallEngine)
+          || !availableEngines.some((item) => item.engine === uninstallEngine && item.ready)}
+        onCancel={() => setUninstallEngine(null)}
+        onConfirm={() => {
+          const engine = uninstallEngine;
+          setUninstallEngine(null);
+          void onUninstall(engine);
+        }}
+      />}
       {requestError && !(operation?.phase === "failed" && operation.commandId === request?.commandId) && <div className="engine-management-notice error"><strong>{t("engineOperationFailed")}</strong><span>{requestError}</span></div>}
       {operation && <div className={`engine-operation-status ${operation.phase}`}>
         <div className="engine-operation-status-head">
@@ -5635,12 +5666,31 @@ function EngineManagementDialog({
                 disabled={!online || !supported || !installed || globalBusy}
                 onClick={() => void onRefresh(engine)}
               >{rowBusy && request?.action === "refresh" ? (actionLabel || t("engineRefreshing")) : t("engineRefresh")}</button>
+              {installed && <button type="button" className="engine-uninstall"
+                disabled={!online || !supported || management?.uninstallSupported !== true || globalBusy || engineBusy}
+                onClick={() => setUninstallEngine(engine)}
+              >{rowBusy && request?.action === "uninstall" ? t("engineUninstalling") : t("engineUninstall")}</button>}
             </div>
           </article>;
         })}
       </div>
     </section>
   </div>;
+}
+
+export function EngineUninstallConfirmation({ hostName, engine, disabled, onCancel, onConfirm }: {
+  hostName: string; engine: CliEngine; disabled: boolean; onCancel(): void; onConfirm(): void;
+}) {
+  const { t } = useI18n();
+  return <section className="engine-uninstall-confirm" role="alertdialog" aria-labelledby="engine-uninstall-title" aria-describedby="engine-uninstall-description">
+    <h3 id="engine-uninstall-title">{t("engineUninstallConfirm")} · {cliEngineLabel(engine)}</h3>
+    <p>{hostName}</p>
+    <p id="engine-uninstall-description">{t("engineUninstallRetainHint")}</p>
+    <div className="engine-management-actions">
+      <button type="button" className="secondary" onClick={onCancel}>{t("engineUninstallCancel")}</button>
+      <button type="button" className="engine-uninstall" disabled={disabled} onClick={onConfirm}>{t("engineUninstallConfirm")}</button>
+    </div>
+  </section>;
 }
 
 function RenameHostDialog({ host, onClose, onSave }: { host: Host; onClose(): void; onSave(name: string): Promise<void> | void }) {

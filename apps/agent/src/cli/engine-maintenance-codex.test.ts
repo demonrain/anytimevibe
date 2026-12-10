@@ -44,6 +44,7 @@ function fixture() {
       engines = [{ engine: "codex", ready: true, version: "1.1.0", latestVersion: "1.1.0" }];
     },
     install: async () => {},
+    uninstall: async () => {},
     installRuntime: async () => "22.0.0",
     reload: async () => {}, syncModels: async () => {}, notify: async () => {}
   });

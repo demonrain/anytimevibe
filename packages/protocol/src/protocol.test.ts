@@ -21,6 +21,14 @@ import {
 } from "./index";
 
 describe("remote client updates", () => {
+  it("requires explicit confirmation and disallows remote uninstall paths or commands", () => {
+    const command = { type: "host.engine.uninstall", commandId: crypto.randomUUID(), cliEngine: "pi" };
+    expect(clientCommandSchema.safeParse(command).success).toBe(false);
+    expect(clientCommandSchema.safeParse({ ...command, confirmed: false }).success).toBe(false);
+    expect(clientCommandSchema.safeParse({ ...command, confirmed: true }).success).toBe(true);
+    expect(clientCommandSchema.safeParse({ ...command, confirmed: true, path: "C:/users" }).success).toBe(false);
+    expect(clientCommandSchema.safeParse({ ...command, confirmed: true, command: "remove" }).success).toBe(false);
+  });
   it("accepts only built-in update actions", () => {
     for (const action of ["check", "upgrade", "cancel"]) {
       expect(clientCommandSchema.safeParse({ type: "host.client.update", commandId: crypto.randomUUID(), action }).success).toBe(true);

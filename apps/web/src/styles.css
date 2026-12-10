@@ -1412,6 +1412,10 @@ button.version-chip:disabled { cursor: default; }
 .engine-management-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 5px; min-width: 0; }
 .engine-management-actions button { min-height: 32px; border: 1px solid #b8cec0; border-radius: 7px; background: #e4eee8; color: #28563c; padding: 6px 8px; font: inherit; font-size: 10px; font-weight: 850; cursor: pointer; white-space: nowrap; }
 .engine-management-actions button.secondary { border-color: var(--line); background: white; color: var(--ink); }
+.engine-management-actions button.engine-uninstall { border-color: #e4c8bd; background: #fcf0ea; color: #923c2c; }
+.engine-uninstall-confirm { border: 1px solid #e4c8bd; border-radius: 12px; padding: 14px; background: #fff9f5; }
+.engine-uninstall-confirm h3 { margin: 0; font-size: 14px; color: #923c2c; }
+.engine-uninstall-confirm p, .engine-management-modal .engine-management-help { font-size: 12px; line-height: 1.6; color: var(--muted); }
 .engine-row-phase { flex: 0 0 100%; color: #47614d; font-size: 10px; text-align: right; }
 .engine-row-phase.failed { color: #9b341e; }
 .engine-row-phase.completed { color: #17633f; }

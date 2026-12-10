@@ -196,9 +196,9 @@ export type EngineCapability = z.infer<typeof engineCapabilitySchema>;
 /** Progress is carried by host.status so older Web clients can ignore these optional fields. */
 export const engineOperationSchema = z.object({
   commandId: z.string().uuid(),
-  action: z.enum(["install", "runtime-install", "update", "refresh"]),
+  action: z.enum(["install", "runtime-install", "update", "refresh", "uninstall"]),
   cliEngine: cliEngineSchema.optional(),
-  phase: z.enum(["checking", "installing", "updating", "verifying", "syncing", "completed", "failed"]),
+  phase: z.enum(["checking", "installing", "updating", "uninstalling", "verifying", "syncing", "completed", "failed"]),
   startedAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
   previousVersion: z.string().max(100).optional(),
@@ -208,6 +208,7 @@ export const engineOperationSchema = z.object({
 export type EngineOperation = z.infer<typeof engineOperationSchema>;
 export const engineManagementSchema = z.object({
   supported: z.literal(true),
+  uninstallSupported: z.boolean().optional(),
   busyEngines: z.array(cliEngineSchema),
   operation: engineOperationSchema.optional()
 });
@@ -383,6 +384,12 @@ export type TaskDirectoryListing = z.infer<typeof taskDirectoryListingSchema>;
 
 export const clientCommandSchema = z.discriminatedUnion("type", [
   commandBase.extend({
+    /** Remove only a locally verified CLI installation, retaining all user data. */
+    type: z.literal("host.engine.uninstall"),
+    cliEngine: cliEngineSchema,
+    confirmed: z.literal(true)
+  }).strict(),
+  commandBase.extend({
     /** Install the supported Node.js LTS runtime into the current user's directory. */
     type: z.literal("host.runtime.install")
   }),
@@ -487,7 +494,9 @@ export const clientCommandSchema = z.discriminatedUnion("type", [
   }),
   /** Ask the agent to re-publish host.status (workspaces, online, versions). Does not require Codex. */
   commandBase.extend({
-    type: z.literal("host.refresh")
+    type: z.literal("host.refresh"),
+    /** Lightweight status refresh without environment probes or session import. */
+    statusOnly: z.boolean().optional()
   }),
   /** Only built-in actions: a browser cannot supply an installer URL, path, or command. */
   commandBase.extend({

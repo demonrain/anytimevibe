@@ -39,6 +39,7 @@ function fixture(blockAt: "persist" | "publish") {
     prepareUpdate: async () => {},
     upgrade: async () => { engines = [{ engine: "pi", ready: true, version: "1.1.0", latestVersion: "1.1.0" }]; },
     install: async () => {},
+    uninstall: async () => {},
     installRuntime: async () => "22.0.0",
     reload: async () => {},
     syncModels: async () => {},

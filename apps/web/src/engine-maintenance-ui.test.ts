@@ -51,6 +51,24 @@ function errorEvent(commandId: string, threadId?: string): AgentEvent {
 }
 
 describe("engine maintenance error events", () => {
+  it("preserves confirmed uninstall progress and removes support reported by a replacement legacy client", () => {
+    const next = reduceEvent(runtimeFixture(), {
+      type: "host.status", eventId, occurredAt: timestamp, online: true,
+      name: "Desktop", platform: "win32", codexVersion: "unknown", workspaces: [],
+      engineManagement: { supported: true, uninstallSupported: true, busyEngines: [], operation: {
+        commandId: operationId, action: "uninstall", cliEngine: "pi", phase: "uninstalling",
+        startedAt: timestamp, updatedAt: timestamp
+      } }
+    });
+    expect(next.engineManagement?.uninstallSupported).toBe(true);
+    expect(next.engineManagement?.operation).toMatchObject({ action: "uninstall", phase: "uninstalling" });
+    const replaced = reduceEvent(next, {
+      type: "host.status", eventId, occurredAt: timestamp, online: true,
+      name: "Older", platform: "win32", codexVersion: "unknown", workspaces: [],
+      engineManagement: { supported: true, busyEngines: [] }
+    });
+    expect(replaced.engineManagement?.uninstallSupported).not.toBe(true);
+  });
   it("restores remote installation progress from host status", () => {
     const next = reduceEvent(runtimeFixture(), {
       type: "host.status", eventId, occurredAt: timestamp, online: true,

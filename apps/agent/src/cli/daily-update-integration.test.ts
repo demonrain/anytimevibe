@@ -1,0 +1,102 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { Script } from "node:vm";
+import { createSourceFile, isFunctionDeclaration, ModuleKind, ScriptTarget, transpileModule } from "typescript";
+import { describe, expect, it } from "vitest";
+
+const source = createSourceFile("main.ts", readFileSync(path.resolve("apps/agent/src/main.ts"), "utf8"), ScriptTarget.Latest, true);
+function productionFunction(name: string, context: object) {
+  const declaration = source.statements.find((node) => isFunctionDeclaration(node) && node.name?.text === name);
+  if (!declaration) throw new Error(`Missing function ${name}`);
+  return new Script(`${transpileModule(declaration.getText(source), { compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.CommonJS } }).outputText}\n${name};`).runInNewContext(context);
+}
+
+function updaterFixture() {
+  const effects: string[] = [];
+  const state = { update: { status: "idle" } as Record<string, unknown> };
+  const context = {
+    app: { isPackaged: true }, clientUpdateController: null, updateCheckInFlight: null, installingUpdate: false,
+    publicState: state, config: { relayUrl: "https://relay.test" }, agentAppVersion: () => "1.0.0",
+    registerUpdateListeners: () => {}, applyLocalProxyToElectronSessions: async () => {},
+    refreshAgentUpdateNetwork: async () => ({ updateFeedUrl: "https://updates.test" }),
+    resolveUpdateSources: () => [{ url: "https://updates.test" }],
+    updateState: (patch: object) => Object.assign(state, patch),
+    pendingDownloadedVersion: null, pendingDownloadedUpdateFile: null,
+    autoUpdater: { setFeedURL: () => {},
+      checkForUpdates: async () => { effects.push("check"); return { isUpdateAvailable: true, updateInfo: { version: "1.1.0" } }; },
+      downloadUpdate: async () => { effects.push("download"); return ["C:/updates/setup.exe"]; }
+    }, logWarn: () => {}
+  };
+  return { effects, state, check: productionFunction("checkForAgentUpdate", context) as (options?: { download?: boolean }) => Promise<void> };
+}
+
+describe("automatic checks integration", () => {
+  it("restores CLI version badges after restart without repeating a successful daily check", async () => {
+    const state = { availableEngines: [], engineCapabilities: [], environment: {} };
+    const refresh = productionFunction("refreshAvailableEngines", {
+      publicState: state, codex: null, codexVersion: "unknown", engineMaintenanceInstance: null,
+      config: { dailyUpdateVersions: { engines: { pi: "1.1.0" } } },
+      detectAvailableEngines: async () => [{ engine: "pi", ready: true, version: "1.0.0" }],
+      normalizeVersionLabel: (version: string) => version, isUpdateAvailable: () => true,
+      taskStore: { getDefaultEngine: () => "pi" }, updateState: (patch: object) => Object.assign(state, patch)
+    });
+    await refresh({ forceModels: false });
+    expect(state.availableEngines[0]).toMatchObject({ latestVersion: "1.1.0", updateAvailable: true });
+  });
+  it("restores a cached client update notice without starting a download", () => {
+    const state = { update: { status: "idle" } };
+    productionFunction("restoreDailyClientUpdateNotice", {
+      config: { dailyUpdateVersions: { client: "1.1.0" } }, publicState: state,
+      agentAppVersion: () => "1.0.0", compareSemverLike: () => 1,
+      updateState: (patch: object) => Object.assign(state, patch)
+    })();
+    expect(state.update).toMatchObject({ status: "available", version: "1.1.0" });
+  });
+  it("retains known update notices when the version source is offline and requests a retry", async () => {
+    const state = { availableEngines: [{ engine: "pi", ready: true, version: "1.0.0", latestVersion: "1.1.0", updateAvailable: true }] };
+    const check = productionFunction("checkInstalledEngineUpdates", {
+      publicState: state, refreshAgentUpdateNetwork: async () => {},
+      enrichEnginesWithLatestVersions: async (items: unknown) => items,
+      updateState: (patch: object) => Object.assign(state, patch), publishHostStatus: async () => {}
+    });
+    expect(await check()).toBe(false);
+    expect(state.availableEngines[0]).toMatchObject({ latestVersion: "1.1.0", updateAvailable: true });
+  });
+  it("does not replace a downloaded or pending installation state during daily checks", async () => {
+    const f = updaterFixture(); f.state.update = { status: "waiting", version: "1.1.0" };
+    await f.check({ download: false });
+    expect(f.effects).toEqual([]);
+    expect(f.state.update.status).toBe("waiting");
+  });
+  it("keeps current runtime state if a CLI is removed while version requests are in flight", async () => {
+    const state = { availableEngines: [{ engine: "pi", ready: true, version: "1.0.0", latestVersion: "1.0.0" }] };
+    const check = productionFunction("checkInstalledEngineUpdates", {
+      publicState: state, refreshAgentUpdateNetwork: async () => {},
+      enrichEnginesWithLatestVersions: async () => {
+        state.availableEngines = [{ engine: "pi", ready: false, version: "", latestVersion: "1.0.0" }];
+        return [{ engine: "pi", ready: true, version: "1.0.0", latestVersion: "1.1.0" }];
+      },
+      normalizeVersionLabel: (value: string) => value, isUpdateAvailable: () => true,
+      updateState: (patch: object) => Object.assign(state, patch), publishHostStatus: async () => {}
+    });
+    await check();
+    expect(state.availableEngines[0]).toMatchObject({ ready: false, version: "" });
+  });
+  it("notifies of client updates without downloading the installer", async () => {
+    const f = updaterFixture();
+    await f.check({ download: false });
+    expect(f.effects).toEqual(["check"]);
+    expect(f.state.update).toMatchObject({ status: "available", version: "1.1.0" });
+  });
+  it("retains explicit upgrade download behavior", async () => {
+    const f = updaterFixture(); await f.check();
+    expect(f.effects).toEqual(["check", "download"]);
+    expect(f.state.update).toMatchObject({ status: "ready", version: "1.1.0" });
+  });
+  it("does not swallow explicit upgrade requests arriving during an automatic check", async () => {
+    const f = updaterFixture();
+    await Promise.all([f.check({ download: false }), f.check()]);
+    expect(f.effects.filter((item) => item === "download")).toHaveLength(1);
+    expect(f.state.update.status).toBe("ready");
+  });
+});
