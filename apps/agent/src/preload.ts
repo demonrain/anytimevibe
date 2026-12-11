@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld("anytimeVibe", {
   checkEnvironment: () => ipcRenderer.invoke("agent:check-environment"),
   installEnvironment: (target: "node" | "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi") => ipcRenderer.invoke("agent:install-environment", target),
   updateEnvironment: (target: "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi") => ipcRenderer.invoke("agent:update-environment", target),
+  uninstallEnvironment: (target: "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi", locale?: string) => ipcRenderer.invoke("agent:uninstall-environment", target, locale),
   checkUpdate: () => ipcRenderer.invoke("agent:check-update"),
   installUpdate: () => ipcRenderer.invoke("agent:install-update"),
   relayTask: (threadId: string) => ipcRenderer.invoke("agent:relay-task", threadId),

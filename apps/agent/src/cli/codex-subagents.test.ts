@@ -11,6 +11,7 @@ import { windowTranscriptMessages } from "@anytimevibe/protocol";
 // Run the actual event/sync entry points without starting Electron or a model turn.
 const source = createSourceFile("main.ts", readFileSync(path.resolve("apps/agent/src/main.ts"), "utf8"), ScriptTarget.Latest, true);
 const names = [
+  "requestCodexRead",
   "handleCodexMessage", "handleCodexMessageBody", "touchAgentTask", "extractCodexThreadList", "extractCodexNextCursor",
   "threadMatchesQuery", "listCodexThreadsForSync", "mapPool", "hideCodexSubagentTask", "cleanupCodexSubagentTasks", "pruneJunkCliImports", "evictStaleNativeCliImports", "isProtectedFromCliImportCleanup",
   "refreshLocalTasks", "refreshLocalTasksImpl", "reconcileOrphanedActiveTasks", "reconcileStaleNativeCodexTurns", "isAnytimeVibeManagedTask", "isHiddenCodexSubagentTask", "retainExternalHandoff", "releaseExternalHandoff", "reserveClientOperation", "withClientOperation", "publishThread", "publishStoredTaskSnapshot", "hasActiveCodexTurn", "hasRunningCodexTurn", "busyCodingEngines", "resolveRelayTask", "recoverAfterCodexAppServerExit"
@@ -30,6 +31,7 @@ function fixture() {
   ]);
   const publicState = { tasks: [{ threadId: "parent", title: "主任务", cwd: "", status: "active", updatedAt: 1, engine: "codex" }], activities: [] };
   const context = {
+    codexReloadInFlight: null, engineMaintenanceInstance: null, quitting: false, installingUpdate: false,
     ...adapter,
     crypto: globalThis.crypto,
     setTimeout,

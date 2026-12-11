@@ -1803,6 +1803,14 @@ function rendererHtml(): string {
   .check b{font-weight:800;flex:0 0 auto}
   .check span{flex:1 1 auto;margin-left:6px;color:#687068;font:10px "Cascadia Code",monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;text-align:right}
   .check button{flex:0 0 auto;margin-left:8px;padding:5px 8px;font-size:10px}
+  .check-actions{display:flex;align-items:center;gap:4px;flex:0 0 auto}
+  .check .check-actions button{margin-left:0}
+  .check button.danger{background:rgba(164,59,37,.08);color:#a43b25;border:1px solid rgba(164,59,37,.18)}
+  .engine-maintenance{margin-top:8px;padding:8px 10px;border-radius:9px;background:rgba(45,118,83,.07);border:1px solid rgba(45,118,83,.15);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+  .engine-maintenance:empty{display:none}
+  .engine-maintenance.error{background:rgba(164,59,37,.06);border-color:rgba(164,59,37,.2)}
+  .engine-maintenance strong{display:block;margin-bottom:3px}
+  .engine-maintenance p{margin:0;white-space:pre-wrap;color:#687068}
   .update-row{display:flex;align-items:center;gap:6px;margin-top:6px;min-width:0;flex-wrap:wrap}
   .update-row .check{flex:1 1 auto;margin:0}
   .update-progress{flex:1 1 100%;height:6px;border-radius:999px;background:rgba(23,33,27,.1);overflow:hidden;margin-top:2px}
@@ -1869,7 +1877,7 @@ function rendererHtml(): string {
     </section>
   </div>
   <div class="tab-panel" data-panel="env" id="panelEnv">
-    <section class="card"><div class="status"><h2 id="envTitle">本机环境</h2><button id="recheck" class="secondary">重新检测</button></div><p class="hint" id="envHint">先安装 Node（Codex 需要）与至少一个编码引擎 CLI，再去做配对。</p><div id="environment" class="checks"></div><div id="updateBox" class="update-row"></div></section>
+    <section class="card"><div class="status"><h2 id="envTitle">本机环境</h2><button id="recheck" class="secondary">重新检测</button></div><p class="hint" id="envHint">先安装 Node（Codex 需要）与至少一个编码引擎 CLI，再去做配对。</p><div id="environment" class="checks"></div><div id="engineMaintenanceBox" class="engine-maintenance" role="status" aria-live="polite"></div><div id="updateBox" class="update-row"></div></section>
   </div>
   <div class="tab-panel" data-panel="pair" id="panelPair">
     <section class="card"><h2 id="pairTitle">中继与配对</h2><p class="hint" id="pairHint">保存中继地址后生成配对码，在 Web 端输入即可绑定本机。</p><div class="stack"><div class="label" id="relayLabel">中继服务器</div><div class="row"><input id="relay" placeholder="https://vibe.demonrain.top"><button id="saveRelay" class="secondary">保存</button></div><div class="row"><button id="startPair">生成配对码</button></div><div id="pairBox"></div><div class="label" id="nameLabel">客户端名称</div><div class="row"><input id="displayName" placeholder="例如：公司电脑" maxlength="64"><button id="saveName" class="secondary">保存名称</button></div></div></section>
@@ -1924,6 +1932,8 @@ function rendererHtml(): string {
   };
   // Keep the setup checklist aligned with all supported coding engines.
   I18N['zh-CN'].logClose='关闭';
+  I18N['zh-CN'].uninstallCli='卸载';
+  I18N.en.uninstallCli='Uninstall';
   I18N['zh-CN'].stepEnvDesc=I18N['zh-CN'].stepEnvDesc.replace('Antigravity','Antigravity / Pi');
   I18N.en.stepEnvDesc=I18N.en.stepEnvDesc.replace('Antigravity CLI','Antigravity / Pi CLI');
   var locale=(function(){try{return localStorage.getItem('anytimevibe-locale')==='en'?'en':'zh-CN';}catch(e){return 'zh-CN';}})();
@@ -1984,6 +1994,8 @@ function rendererHtml(): string {
   var startPair=document.querySelector('#startPair');
   var meta=document.querySelector('#meta');
   var environment=document.querySelector('#environment');
+  var engineMaintenanceBox=document.querySelector('#engineMaintenanceBox');
+  var pendingEngineAction=false;
   var updateBox=document.querySelector('#updateBox');
   var activityBox=document.querySelector('#activityBox');
   var taskBox=document.querySelector('#taskBox');
@@ -2064,6 +2076,33 @@ function rendererHtml(): string {
       return new Date(n*1000).toLocaleString(undefined,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
     }catch(e){ return ''; }
   }
+  function engineLabel(engine){
+    return {codex:'Codex CLI',claude:'Claude Code',grok:'Grok Build',cursor:'Cursor Agent',antigravity:'Antigravity',pi:'Pi'}[engine]||engine||'';
+  }
+  function maintenanceIsRunning(state){
+    var operation=state.engineManagement&&state.engineManagement.operation;
+    return !!(operation&&operation.phase!=='completed'&&operation.phase!=='failed');
+  }
+  function renderEngineMaintenance(state){
+    if(!engineMaintenanceBox) return;
+    var operation=state.engineManagement&&state.engineManagement.operation;
+    if(!operation){engineMaintenanceBox.innerHTML='';return;}
+    var phases=locale==='en'
+      ? {checking:'Checking',installing:'Installing',updating:'Updating',uninstalling:'Uninstalling',verifying:'Verifying',syncing:'Syncing models',completed:'Completed',failed:'Failed'}
+      : {checking:'检查中',installing:'安装中',updating:'升级中',uninstalling:'卸载中',verifying:'验证中',syncing:'同步模型中',completed:'已完成',failed:'操作失败'};
+    engineMaintenanceBox.className='engine-maintenance'+(operation.phase==='failed'?' error':'');
+    engineMaintenanceBox.innerHTML='<strong>'+escapeHtml(engineLabel(operation.cliEngine))+' · '+escapeHtml(phases[operation.phase]||operation.phase)+'</strong><p>'+escapeHtml(operation.detail||'')+'</p>';
+  }
+  function runEnvironmentAction(action,target){
+    var method=action+'Environment';
+    if(!api||typeof api[method]!=='function'||pendingEngineAction) return;
+    pendingEngineAction=true;
+    paint(lastPaintState||initialState);
+    return Promise.resolve().then(function(){return api[method](target,locale);})
+      .then(function(state){if(state) paint(state);})
+      .catch(function(error){shortAlert(error);})
+      .finally(function(){pendingEngineAction=false;paint(lastPaintState||initialState);refresh();});
+  }
   function paint(state){
     try{
       if(!state) return;
@@ -2089,6 +2128,9 @@ function rendererHtml(): string {
       if(meta) meta.textContent='\u5ba2\u6237\u7aef v'+(state.agentVersion||${JSON.stringify(PRODUCT_VERSION)})+(state.hostId?' \u00b7 '+String(state.hostId).slice(0,8):'');
       var env=state.environment||{nodeInstalled:false,codexCompatible:false,codexInstalled:false};
       var engines=state.availableEngines||[];
+      var maintenanceBusy=maintenanceIsRunning(state)||pendingEngineAction;
+      var busyEngines=(state.engineManagement&&state.engineManagement.busyEngines)||[];
+      renderEngineMaintenance(state);
       if(!state.environmentReady){
         if(environment) environment.innerHTML='<div class="check"><b>\u672c\u673a\u73af\u5883</b><span>\u6b63\u5728\u68c0\u6d4b\u672c\u673a\u7f16\u7801\u73af\u5883\uff0c\u8bf7\u7a0d\u5019\u2026</span></div>';
         renderGuide(state);
@@ -2105,6 +2147,9 @@ function rendererHtml(): string {
       }else if(codexNeedsUpdate){
         codexAction='<button data-update="codex">'+escapeHtml(t('updateCli'))+'</button>';
       }
+      if(env.codexInstalled&&api&&api.uninstallEnvironment){
+        codexAction+='<button data-uninstall="codex" class="danger">'+escapeHtml(t('uninstallCli'))+'</button>';
+      }
       if(environment){
         var engineExtra=engines.filter(function(item){return item.engine!=='codex';}).map(function(item){
           var label=item.engine==='claude'?'Claude Code':item.engine==='cursor'?'Cursor Agent':item.engine==='antigravity'?'Antigravity':item.engine==='pi'?'Pi':item.engine==='grok'?'Grok Build':'Codex';
@@ -2117,8 +2162,11 @@ function rendererHtml(): string {
           var action=!item.ready
             ? '<button data-install="'+escapeHtml(item.engine)+'" class="secondary">'+escapeHtml(t('installCli'))+'</button>'
             : (item.updateAvailable?'<button data-update="'+escapeHtml(item.engine)+'">'+escapeHtml(t('updateCli'))+'</button>':'');
+          if(item.ready&&api&&api.uninstallEnvironment){
+            action+='<button data-uninstall="'+escapeHtml(item.engine)+'" class="danger">'+escapeHtml(t('uninstallCli'))+'</button>';
+          }
           var tone=item.ready?(item.updateAvailable?'warn':'ok'):'';
-          return '<div class="check '+tone+'"><b>'+escapeHtml(label)+'</b><span>'+escapeHtml(versionText)+'</span>'+action+'</div>';
+          return '<div class="check '+tone+'"><b>'+escapeHtml(label)+'</b><span title="'+escapeHtml(versionText)+'">'+escapeHtml(versionText)+'</span><div class="check-actions">'+action+'</div></div>';
         }).join('');
         var codexVersionText=env.codexVersion||(env.codexInstalled?(locale==='en'?'Incompatible':'版本不兼容'):(locale==='en'?'Not installed':'未安装'));
         if(env.codexCompatible&&codexInfo&&codexInfo.latestVersion){
@@ -2126,21 +2174,13 @@ function rendererHtml(): string {
             ? (codexVersionText+' → '+codexInfo.latestVersion)
             : (codexVersionText+(locale==='en'?' (latest)':'（已是最新）'));
         }
-        environment.innerHTML='<div class="check '+(env.nodeInstalled?'ok':'')+'"><b>Node.js</b><span>'+escapeHtml(env.nodeVersion||(locale==='en'?'Not installed':'未安装'))+'</span>'+nodeAction+'</div><div class="check '+(env.codexCompatible?(codexNeedsUpdate?'warn':'ok'):'')+'"><b>Codex CLI</b><span>'+escapeHtml(codexVersionText)+'</span>'+codexAction+'</div>'+engineExtra;
-        environment.querySelectorAll('button[data-install]').forEach(function(button){
-          button.addEventListener('click',function(){
-            if(!api) return;
-            var target=button.getAttribute('data-install');
-            button.disabled=true;
-            api.installEnvironment(target).catch(function(error){shortAlert(error);}).finally(function(){try{button.disabled=false;}catch(e){}});
-          });
-        });
-        environment.querySelectorAll('button[data-update]').forEach(function(button){
-          button.addEventListener('click',function(){
-            if(!api||!api.updateEnvironment) return;
-            var target=button.getAttribute('data-update');
-            button.disabled=true;
-            api.updateEnvironment(target).catch(function(error){shortAlert(error);}).finally(function(){try{button.disabled=false;}catch(e){}});
+        environment.innerHTML='<div class="check '+(env.nodeInstalled?'ok':'')+'"><b>Node.js</b><span>'+escapeHtml(env.nodeVersion||(locale==='en'?'Not installed':'未安装'))+'</span>'+nodeAction+'</div><div class="check '+(env.codexCompatible?(codexNeedsUpdate?'warn':'ok'):'')+'"><b>Codex CLI</b><span title="'+escapeHtml(codexVersionText)+'">'+escapeHtml(codexVersionText)+'</span><div class="check-actions">'+codexAction+'</div></div>'+engineExtra;
+        ['install','update','uninstall'].forEach(function(action){
+          environment.querySelectorAll('button[data-'+action+']').forEach(function(button){
+            var target=button.getAttribute('data-'+action);
+            button.disabled=maintenanceBusy||busyEngines.indexOf(target)>=0;
+            if(button.disabled) button.title=locale==='en'?'Wait for tasks and maintenance to finish':'请等待任务及维护操作结束';
+            button.addEventListener('click',function(){return runEnvironmentAction(action,target);});
           });
         });
       }
@@ -4703,6 +4743,32 @@ async function ensureCodex(options: { maintenance?: boolean } = {}): Promise<voi
   return withClientOperation(() => ensureCodexImpl(options));
 }
 
+/** Only idempotent native reads may be retried after a connection replacement. */
+async function requestCodexRead(method: "thread/list" | "thread/read", params: unknown): Promise<any> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (quitting || installingUpdate) throw new Error("客户端正在退出或安装更新，暂不能同步 Codex。");
+    if (engineMaintenanceInstance?.isUpdating("codex")) throw new Error("Codex 正在维护，请稍后同步任务。");
+    if (codexReloadInFlight) await codexReloadInFlight;
+    if (!codex) await ensureCodex();
+    // Startup yields too: a credential watcher can begin another reload meanwhile.
+    if (codexReloadInFlight) await codexReloadInFlight;
+    if (quitting || installingUpdate) throw new Error("客户端正在退出或安装更新，暂不能同步 Codex。");
+    if (engineMaintenanceInstance?.isUpdating("codex")) throw new Error("Codex 正在维护，请稍后同步任务。");
+    const adapter = codex;
+    if (!adapter) throw new Error("Codex 连接尚未就绪，请稍后刷新任务。");
+    try {
+      const result = await adapter.request(method, params);
+      if (codex !== adapter) throw new Error("Codex app-server reloading");
+      return result;
+    } catch (error) {
+      if (attempt > 0 || quitting || installingUpdate || engineMaintenanceInstance?.isUpdating("codex")
+        || (codex === adapter && !codexReloadInFlight)) throw error;
+      // No turn/start, steer, interrupt, name/set or approval response is replayed.
+    }
+  }
+  throw new Error("Codex 正在重载，请稍后刷新任务。");
+}
+
 async function ensureCodexImpl(options: { maintenance?: boolean } = {}): Promise<void> {
   const release = options.maintenance ? undefined : getEngineMaintenance().reserveRun("codex");
   try {
@@ -6219,7 +6285,7 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
       try {
         await ensureCodex();
         const nativeThreadId = stored?.providerSessionId || threadId;
-        const result = await codex!.request("thread/read", { threadId: nativeThreadId, includeTurns: true });
+        const result = await requestCodexRead("thread/read", { threadId: nativeThreadId, includeTurns: true });
         const snapshot = threadToSnapshot(result.thread);
         messages = sanitizeTranscriptMessages(
           mergeSnapshotUserPrompts(snapshot.messages, stored?.messages || [])
@@ -8557,7 +8623,7 @@ async function listCodexThreadsForSync(options: {
   let cursor: string | undefined;
 
   for (let page = 0; page < maxPages; page += 1) {
-    const response = await codex!.request("thread/list", {
+    const response = await requestCodexRead("thread/list", {
       limit: pageLimit,
       sortDirection: "desc",
       sortKey: "updated_at",
@@ -8691,8 +8757,7 @@ async function resolveRelayTask(threadId: string): Promise<AgentTask & { provide
   if (!stored || stored.engine === "codex") {
     const nativeId = stored?.providerSessionId || threadId;
     await codexThreads.ensureThread(nativeId, async (id) => {
-      if (!codex) await ensureCodex();
-      const result = await codex!.request("thread/read", { threadId: id, includeTurns: false });
+      const result = await requestCodexRead("thread/read", { threadId: id, includeTurns: false });
       return result.thread;
     }).catch(() => undefined);
     if (isHiddenCodexSubagentTask(nativeId, stored)) {
@@ -8715,8 +8780,7 @@ async function resolveRelayTask(threadId: string): Promise<AgentTask & { provide
   if (cached?.engine && cached.engine !== "codex") return cached;
   if (cached?.engine === "codex" || !cached) {
     try {
-      await ensureCodex();
-      const result = await codex!.request("thread/read", { threadId, includeTurns: false });
+      const result = await requestCodexRead("thread/read", { threadId, includeTurns: false });
       codexThreads.observeThread(result.thread);
       if (isHiddenCodexSubagentTask(threadId)) {
         await hideCodexSubagentTask(threadId);
@@ -9848,6 +9912,43 @@ async function recheckLocalEnvironment(): Promise<typeof publicState> {
   return publicState;
 }
 
+async function uninstallEnvironment(target: CliEngine, locale: string = "zh-CN"): Promise<typeof publicState> {
+  if (!["codex", "claude", "grok", "cursor", "antigravity", "pi"].includes(target)) {
+    throw new Error("未知的卸载目标");
+  }
+  const release = reserveClientOperation();
+  let confirmed = false;
+  try {
+    const english = locale === "en";
+    const labels: Record<CliEngine, string> = { codex: "Codex CLI", claude: "Claude Code", grok: "Grok Build", cursor: "Cursor Agent", antigravity: "Antigravity", pi: "Pi" };
+    const options: Electron.MessageBoxOptions = {
+      type: "warning",
+      title: english ? "Uninstall coding engine" : "卸载编码引擎",
+      message: english ? `Uninstall ${labels[target]}?` : `确认卸载 ${labels[target]}？`,
+      detail: english
+        ? "Only a verified CLI installation will be removed. Configuration, credentials, history and project files will be kept. Running, queued or approval-pending tasks prevent removal. Unsupported installation sources require manual removal."
+        : "仅卸载已验证归属的 CLI，保留配置、登录凭据、历史记录和项目文件。有运行、排队或待审批任务时不能卸载；不支持的安装来源会提示手动处理。",
+      buttons: english ? ["Cancel", "Uninstall CLI"] : ["取消", "卸载 CLI"],
+      defaultId: 0, cancelId: 0, noLink: true
+    };
+    const result = isWindowAlive()
+      ? await dialog.showMessageBox(windowRef!, options)
+      : await dialog.showMessageBox(options);
+    if (result.response !== 1) return publicState;
+    confirmed = true;
+    await getEngineMaintenance().execute({
+      type: "host.engine.uninstall", commandId: crypto.randomUUID(), cliEngine: target, confirmed: true
+    });
+    return await recheckLocalEnvironment();
+  } catch (error) {
+    handleError(error);
+    throw error;
+  } finally {
+    if (confirmed) scheduleDrainAllTurnQueues();
+    release();
+  }
+}
+
 function registerIpc(): void {
   ipcMain.handle("agent:get-state", () => publicState);
   ipcMain.handle("agent:set-relay-url", async (_event, relayUrl: string) => {
@@ -9914,6 +10015,7 @@ function registerIpc(): void {
     return { path: agentLogFilePath };
   });
   ipcMain.handle("agent:check-environment", async () => withClientOperation(recheckLocalEnvironment));
+  ipcMain.handle("agent:uninstall-environment", async (_event, target: CliEngine, locale?: string) => uninstallEnvironment(target, locale));
   ipcMain.handle("agent:install-environment", async (_event, target: "node" | "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi") => {
     if (target !== "node" && target !== "codex" && target !== "claude" && target !== "grok" && target !== "cursor" && target !== "antigravity" && target !== "pi") {
       throw new Error("未知的安装目标");
