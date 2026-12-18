@@ -2,7 +2,7 @@ import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { AgentEvent } from "@anytimevibe/protocol";
-import { ChatMessageStream, reduceEvent } from "./App";
+import { ChatMessageStream, codexTransitionHint, isTaskExecutionFailure, reduceEvent } from "./App";
 import { I18nProvider } from "./i18n/I18nProvider";
 import { normalizeAssistantMarkdown, normalizeMermaidChart, sanitizeMermaidSvg } from "./markdown-display";
 
@@ -48,6 +48,38 @@ function deltaEvent(delta: string, itemId = "native-message", threadId = "thread
 }
 
 describe("assistant stream display", () => {
+  it.each(["interrupted", "cancelled", "canceled", "stopped"])("does not invent an error message for a normal %s turn", (status) => {
+    const runtime = reduceEvent(runtimeFixture(), {
+      type: "turn.completed", eventId: "stop-event", occurredAt: "2026-12-18T07:15:25Z",
+      threadId: "thread-1", turnId: "turn-1", status
+    });
+    expect(runtime.tasks["thread-1"]?.messages).toEqual([]);
+    expect(runtime.tasks["thread-1"]?.status).toBe(status);
+    expect(runtime.tasks["thread-1"]?.activeTurnId).toBeUndefined();
+    expect(isTaskExecutionFailure(status)).toBe(false);
+  });
+
+  it("still explains a genuine failed turn without native error details", () => {
+    const runtime = reduceEvent(runtimeFixture(), {
+      type: "turn.completed", eventId: "failure-event", occurredAt: "2026-12-18T07:15:25Z",
+      threadId: "thread-1", turnId: "turn-1", status: "failed"
+    });
+    expect(runtime.tasks["thread-1"]?.messages).toEqual([
+      expect.objectContaining({ role: "system", text: expect.stringContaining("任务失败") })
+    ]);
+    expect(isTaskExecutionFailure("failed")).toBe(true);
+  });
+
+  it("shows a localized transition hint only for the turn being switched", () => {
+    const messages: Message[] = [{ id: "assistant:old-turn:stage:priority-switch", role: "assistant", text: "正在切换至插队任务…" }];
+    expect(codexTransitionHint(messages, "old-turn", "zh-CN")).toBe("正在切换至插队任务…");
+    expect(codexTransitionHint(messages, "old-turn", "en")).toBe("Switching to the priority task…");
+    expect(codexTransitionHint(messages, "new-turn", "zh-CN")).toBeUndefined();
+    expect(codexTransitionHint(messages, undefined, "zh-CN")).toBeUndefined();
+    expect(codexTransitionHint([{ ...messages[0]!, id: "assistant:priority-turn:stage:original-resume" }], "priority-turn", "zh-CN"))
+      .toBe("插队任务已完成，正在继续原任务…");
+  });
+
   it.each([
     ['X:\\项目 文件\\患者资料.docx', '患者资料.docx'],
     ['H:/git/outputs/报告.pdf', '报告.pdf'],

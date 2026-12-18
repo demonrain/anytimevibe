@@ -739,6 +739,22 @@ function isFailedTaskStatus(status: string | undefined): boolean {
   );
 }
 
+/** Stopped turns remain eligible for resend, but are not execution errors. */
+export function isTaskExecutionFailure(status: string | undefined): boolean {
+  return taskStatusMeta(String(status || "")).tone === "failed";
+}
+
+export function codexTransitionHint(messages: Task["messages"], activeTurnId: string | undefined, locale: string): string | undefined {
+  if (!activeTurnId) return undefined;
+  if (messages.some((message) => message.id === "assistant:" + activeTurnId + ":stage:priority-switch")) {
+    return locale === "en" ? "Switching to the priority task…" : "正在切换至插队任务…";
+  }
+  if (messages.some((message) => message.id === "assistant:" + activeTurnId + ":stage:original-resume")) {
+    return locale === "en" ? "Priority task completed. Resuming the original task…" : "插队任务已完成，正在继续原任务…";
+  }
+  return undefined;
+}
+
 /** Only treat short, explicit failure notes as error text — not long assistant dumps mis-tagged as system. */
 function isErrorSystemMessage(text: string | undefined): boolean {
   const value = String(text || "").trim();
@@ -2568,7 +2584,7 @@ export function reduceEvent(
           text: errText.startsWith("错误") || errText.startsWith("任务失败") ? errText : `错误：${errText}`
         });
       }
-    } else if (isFailedTaskStatus(event.status)) {
+    } else if (isTaskExecutionFailure(event.status)) {
       const hasSystem = task.messages.some((message: Task["messages"][number]) => message.role === "system" && isErrorSystemMessage(message.text));
       if (!hasSystem) {
         task.messages.push({
@@ -4735,9 +4751,11 @@ function TaskConversation({
   // task as running only while the agent exposes a live turn or an approval card.
   // This prevents an idle Codex thread from blocking the composer forever.
   const running = (Boolean(task.activeTurnId) && !isStaleTask(task)) || task.approvals.length > 0;
+  const transitionHint = codexTransitionHint(task.messages, task.activeTurnId, locale);
   const canSteerQueuedItem = taskEngine === "codex"
     && Boolean(task.activeTurnId)
     && !isStaleTask(task)
+    && !transitionHint
     && task.approvals.length === 0;
   const permissionOptions = useMemo(
     () => permissionOptionsForEngine(taskEngine, locale),
@@ -4993,7 +5011,7 @@ function TaskConversation({
   );
   const showFailureBanner = !running
     && !sendingPrompt
-    && statusFailed
+    && isTaskExecutionFailure(task.status)
     && !statusCompleted
     && (Boolean(lastSystemError) || !hasLongNonErrorSystem);
 
@@ -5291,7 +5309,7 @@ function TaskConversation({
         pendingFailed={pendingFailed}
         running={running}
         processingLabel={t("processing")}
-        processingHint={t("processingHint")}
+        processingHint={transitionHint || t("processingHint")}
         showFailureBanner={showFailureBanner}
         failureTitle={locale === "en" ? "Task failed" : "任务执行失败"}
         failureBody={lastSystemError || (locale === "en"

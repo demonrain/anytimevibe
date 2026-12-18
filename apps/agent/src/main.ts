@@ -631,6 +631,8 @@ type PendingCodexSteering = {
   phase: "interrupting" | "priorityStarting" | "priority" | "resumingStarting" | "resuming";
   priorityTurnId?: string;
   resumeTurnId?: string;
+  /** Intermediate turns share the original baseline; sync Diff only at the final boundary. */
+  preserveDiffBaseline?: boolean;
 };
 /** A priority queue item temporarily owns the thread while the original turn is resumed. */
 const pendingCodexSteeringByThread = new Map<string, PendingCodexSteering>();
@@ -984,6 +986,14 @@ async function restoreSteeringQueueItem(threadId: string, item: QueuedTurnStart)
   }
 }
 
+/** A product task remains active while one native turn hands over to the next. */
+function codexSteeringTransitionTurnId(threadId: string): string | undefined {
+  const steering = pendingCodexSteeringByThread.get(threadId);
+  if (steering?.phase === "interrupting" || steering?.phase === "priorityStarting") return steering.interruptedTurnId;
+  if (steering?.phase === "resumingStarting") return steering.priorityTurnId;
+  return undefined;
+}
+
 async function startCodexSteeringFollowUp(threadId: string, steering: PendingCodexSteering): Promise<void> {
   const queued = steering.queued;
   steering.phase = "priorityStarting";
@@ -998,6 +1008,7 @@ async function startCodexSteeringFollowUp(threadId: string, steering: PendingCod
     ...(queued.reasoningEffort ? { reasoningEffort: queued.reasoningEffort } : {}),
     ...(queued.fast === true || queued.fast === false ? { fast: queued.fast } : {})
   };
+  turnStartingByThread.delete(threadId);
   await handleCommandImpl(queuedCommand);
   const priorityTurnId = activeTurnByThread.get(threadId);
   if (!priorityTurnId) throw new Error("插队任务未能启动");
@@ -1016,6 +1027,7 @@ async function resumeCodexOriginalTask(threadId: string, steering: PendingCodexS
     // request as a replacement for the original task.
     prompt: "Continue the original task from before the priority task. Review the previous context and finish any remaining work without repeating completed work."
   };
+  turnStartingByThread.delete(threadId);
   await handleCommandImpl(resumeCommand);
   const resumeTurnId = activeTurnByThread.get(threadId);
   if (!resumeTurnId) throw new Error("原任务恢复回合未能启动");
@@ -4914,6 +4926,7 @@ async function recoverAfterCodexAppServerExit(detail: string): Promise<void> {
     if (engine && engine !== "codex") continue;
     stuckThreadIds.add(threadId);
   }
+  for (const threadId of pendingCodexSteeringByThread.keys()) stuckThreadIds.add(threadId);
   if (!stuckThreadIds.size) return;
 
   const oom = /memory allocation|out of memory|oom/i.test(detail);
@@ -4923,9 +4936,15 @@ async function recoverAfterCodexAppServerExit(detail: string): Promise<void> {
   logWarn("Codex 退出，清理卡住的 turn 并尝试 drain 队列", [...stuckThreadIds].map((id) => id.slice(0, 8)).join(","));
 
   for (const threadId of stuckThreadIds) {
-    const turnId = activeTurnByThread.get(threadId) || crypto.randomUUID();
+    const steering = pendingCodexSteeringByThread.get(threadId);
+    const turnId = activeTurnByThread.get(threadId) || codexSteeringTransitionTurnId(threadId) || crypto.randomUUID();
+    const restorePriority = steering
+      && (steering.phase === "interrupting" || steering.phase === "priorityStarting")
+      && !steering.priorityTurnId;
+    pendingCodexSteeringByThread.delete(threadId);
     activeTurnByThread.delete(threadId);
     turnStartingByThread.delete(threadId);
+    if (restorePriority) await restoreSteeringQueueItem(threadId, steering.queued).catch(() => undefined);
     finishLocalActivity(threadId, "failed");
     const stored = taskStore.get(threadId);
     if (stored) {
@@ -5687,7 +5706,7 @@ async function publishStoredTaskSnapshot(
   // While a live turn is tracked, never publish a stale terminal status from the previous
   // turn. Usage heartbeats reuse this path and would otherwise flip the web UI to「已完成」
   // mid-stream (Codex follow-ups often leave taskStore.status as the prior completion).
-  const liveTurnId = activeTurnByThread.get(task.threadId);
+  const liveTurnId = activeTurnByThread.get(task.threadId) || codexSteeringTransitionTurnId(task.threadId);
   const publishStatus = externalHandoffCountByThread.has(task.threadId)
     ? "active"
     : liveTurnId && !isInProgressStoredStatus(task.status)
@@ -7160,7 +7179,8 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
       turnUsageByThread.delete(threadId);
     }
     if (threadId) {
-      clearEngineDiffChunks(threadId);
+      const preserveDiffBaseline = pendingCodexSteeringByThread.get(threadId)?.preserveDiffBaseline;
+      if (!preserveDiffBaseline) clearEngineDiffChunks(threadId);
       touchAgentTask(threadId, { status: "active", engine: "codex" });
       // Persist active so usage heartbeats / lightweight snapshots do not keep
       // broadcasting the previous turn's "completed" status mid-stream.
@@ -7174,10 +7194,12 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
         await taskStore.upsert(storedForStatus);
       }
       const stored = taskStore.get(threadId);
-      await captureTurnDiffBaseline(
-        threadId,
-        preferTaskCwd(stored?.cwd, publicState.tasks.find((item) => item.threadId === threadId)?.cwd)
-      );
+      if (!preserveDiffBaseline) {
+        await captureTurnDiffBaseline(
+          threadId,
+          preferTaskCwd(stored?.cwd, publicState.tasks.find((item) => item.threadId === threadId)?.cwd)
+        );
+      }
       const nativeModel = String(params.turn?.model ?? params.model ?? "").trim();
       await persistAndPublishRunInfo(
         threadId,
@@ -7199,21 +7221,37 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
     const turnContextUsage = normalizeTurnContextUsage(params);
     const sessionUsage = normalizeSessionContextUsage(params);
     const errorMessage = extractCodexTurnError(params.turn) || extractCodexTurnError(params);
-    finishLocalActivity(threadId, turnStatus);
+    const steering = pendingCodexSteeringByThread.get(threadId);
+    const succeeded = /^(completed|complete|success|succeeded)$/i.test(turnStatus);
+    const expectedInterruption = /^(interrupted|cancelled|canceled|stopped)$/i.test(turnStatus);
+    const continuation = !errorMessage && steering && (
+      steering.phase === "interrupting" && steering.interruptedTurnId === turnId && (expectedInterruption || succeeded)
+        ? "priority"
+        : (steering.phase === "priority" && steering.priorityTurnId === turnId && succeeded ? "resume" : undefined)
+    );
+    if (continuation) {
+      steering.phase = continuation === "priority" ? "priorityStarting" : "resumingStarting";
+      steering.preserveDiffBaseline = true;
+    } else {
+      finishLocalActivity(threadId, turnStatus);
+    }
     await flushRemoteDeltas();
+    if (continuation && pendingCodexSteeringByThread.get(threadId) !== steering) return;
     const pendingUsage = pendingUsageByThread.get(threadId);
     const finalTurnUsage = turnUsageByThread.get(threadId) ?? turnContextUsage;
     if (!turnId || activeTurnByThread.get(threadId) === turnId) activeTurnByThread.delete(threadId);
-    lastProgressAtByThread.delete(threadId);
+    if (continuation) lastProgressAtByThread.set(threadId, Date.now() / 1000);
+    else lastProgressAtByThread.delete(threadId);
     turnUsageByThread.delete(threadId);
     const usageTimer = usageFlushTimers.get(threadId);
     if (usageTimer) clearTimeout(usageTimer);
     usageFlushTimers.delete(threadId);
     pendingUsageByThread.delete(threadId);
-    turnStartingByThread.delete(threadId);
+    if (continuation) turnStartingByThread.add(threadId);
+    else turnStartingByThread.delete(threadId);
     const completedStored = taskStore.get(threadId);
     if (completedStored) {
-      completedStored.status = turnStatus;
+      completedStored.status = continuation ? "active" : turnStatus;
       if (pendingUsage || contextUsage || sessionUsage || finalTurnUsage) {
         const withPending = pendingUsage
           ? mergeContextUsage(completedStored.contextUsage, pendingUsage)
@@ -7226,9 +7264,46 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
           completedStored.sessionContextUsage = mergeContextUsage(completedStored.sessionContextUsage, sessionUsage);
         }
         if (finalTurnUsage) completedStored.turnContextUsage = finalTurnUsage;
-        completedStored.updatedAt = Date.now() / 1000;
-        await taskStore.upsert(completedStored);
       }
+      completedStored.updatedAt = Date.now() / 1000;
+      await taskStore.upsert(completedStored);
+    }
+    if (continuation && steering) {
+      // A native interrupt is not a product-task failure/completion. Keep the web
+      // running across this boundary, including older clients, and do not put git
+      // diff or thread/read round trips on the priority/resume critical path.
+      if (contextUsage || pendingUsage || sessionUsage || finalTurnUsage) {
+        await publish({
+          type: "usage.updated", eventId: crypto.randomUUID(), occurredAt: new Date().toISOString(), threadId,
+          contextUsage: contextUsage || pendingUsage || {},
+          ...(completedStored?.sessionContextUsage || sessionUsage ? { sessionContextUsage: completedStored?.sessionContextUsage || sessionUsage } : {}),
+          ...(finalTurnUsage ? { turnContextUsage: finalTurnUsage } : {})
+        }, false).catch(() => undefined);
+      }
+      const detail = continuation === "priority" ? "正在切换至插队任务…" : "插队任务已完成，正在继续原任务…";
+      appendLocalActivityStage(threadId, detail);
+      await publish({
+        type: "turn.delta", eventId: crypto.randomUUID(), occurredAt: new Date().toISOString(),
+        threadId, turnId, itemId: continuation === "priority" ? "stage:priority-switch" : "stage:original-resume", delta: detail
+      }, false).catch(() => undefined);
+      // A user stop can cancel the handover while the relay write yields.
+      if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
+      try {
+        if (continuation === "priority") await startCodexSteeringFollowUp(threadId, steering);
+        else await resumeCodexOriginalTask(threadId, steering);
+      } catch (error) {
+        if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
+        pendingCodexSteeringByThread.delete(threadId);
+        turnStartingByThread.delete(threadId);
+        if (continuation === "priority") await restoreSteeringQueueItem(threadId, steering.queued).catch(() => undefined);
+        finishLocalActivity(threadId, "failed");
+        if (taskStore.get(threadId)) await taskStore.setStatus(threadId, "failed");
+        await publish({
+          type: "error", eventId: crypto.randomUUID(), occurredAt: new Date().toISOString(), threadId,
+          message: (continuation === "priority" ? "插队任务启动失败：" : "原任务恢复失败：") + (error instanceof Error ? error.message : String(error))
+        }, true).catch(() => undefined);
+      }
+      return;
     }
     const failed = isTerminalTurnStatus(turnStatus) && /error|fail/i.test(turnStatus);
     if (failed && errorMessage) {
@@ -7276,6 +7351,7 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
       ...(errorMessage ? { errorMessage } : {})
     }, true, "completed");
     // Workspace git diff + any fileChange patches → Diff tab.
+    if (steering) steering.preserveDiffBaseline = false;
     try {
       if (turnId) await publishTaskDiff(threadId, turnId);
     } catch {
@@ -7284,7 +7360,6 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
     // Refresh snapshot so final assistant text / lastDiff / system errors are complete.
     // Touch updatedAt so web/agent lists reorder by last activity (not create time).
     try { await publishThread(threadId, { touch: true }); } catch { /* ignore */ }
-    const steering = pendingCodexSteeringByThread.get(threadId);
     if (steering?.phase === "interrupting" && steering.interruptedTurnId === turnId) {
       try {
         await startCodexSteeringFollowUp(threadId, steering);
@@ -8213,7 +8288,7 @@ async function publishThread(threadId: string, options: { touch?: boolean } = {}
   const updatedAt = options.touch
     ? Math.max(normalizeUnixSeconds(snapshot.updatedAt), Date.now() / 1000)
     : normalizeUnixSeconds(snapshot.updatedAt);
-  const liveTurnId = snapshot.activeTurnId || activeTurnByThread.get(threadId);
+  const liveTurnId = snapshot.activeTurnId || activeTurnByThread.get(threadId) || codexSteeringTransitionTurnId(threadId);
   // Prefer a live in-flight turn over a stale completed/idle snapshot status.
   const publishStatus = externalHandoffCountByThread.has(threadId)
     ? "active"
@@ -8303,6 +8378,7 @@ async function reconcileOrphanedActiveTasks(): Promise<number> {
       // reports an older status during reconnect or app-server reload.
       if (activeTurnByThread.has(task.threadId)
         || turnStartingByThread.has(task.threadId)
+        || pendingCodexSteeringByThread.has(task.threadId)
         || activeNativeCodexTurns.has(nativeThreadId)) continue;
       // Codex app-server may lose a notification during reconnect. Read its durable
       // thread state before deciding that the task is orphaned.

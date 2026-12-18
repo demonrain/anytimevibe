@@ -6,11 +6,12 @@ import { describe, expect, it } from "vitest";
 import * as adapter from "../codex-adapter";
 import { TaskStore } from "./task-store";
 import { CodexThreadRegistry } from "./codex-threads";
-import { windowTranscriptMessages } from "@anytimevibe/protocol";
+import { mergeContextUsage, windowTranscriptMessages } from "@anytimevibe/protocol";
 
 // Run the actual event/sync entry points without starting Electron or a model turn.
 const source = createSourceFile("main.ts", readFileSync(path.resolve("apps/agent/src/main.ts"), "utf8"), ScriptTarget.Latest, true);
 const names = [
+  "startCodexSteeringFollowUp", "resumeCodexOriginalTask", "restoreSteeringQueueItem", "codexSteeringTransitionTurnId",
   "requestCodexRead",
   "handleCodexMessage", "handleCodexMessageBody", "touchAgentTask", "extractCodexThreadList", "extractCodexNextCursor",
   "threadMatchesQuery", "listCodexThreadsForSync", "mapPool", "hideCodexSubagentTask", "cleanupCodexSubagentTasks", "pruneJunkCliImports", "evictStaleNativeCliImports", "isProtectedFromCliImportCleanup",
@@ -23,6 +24,10 @@ const script = new Script(`${transpileModule(declarations.map((node) => node.get
 
 function fixture() {
   const events: Array<Record<string, any>> = [];
+  const commands: Array<Record<string, any>> = [];
+  const diffCalls: string[] = [];
+  const baselineCalls: string[] = [];
+  const clearDiffCalls: string[] = [];
   const deltas: Array<{ threadId: string; text: string }> = [];
   const deletedLocalThreadIds: string[] = [];
   const threads = new Map<string, Record<string, any>>([
@@ -41,19 +46,26 @@ function fixture() {
     activeTurnByThread: new Map([["parent", "parent-turn"]]),
     lastProgressAtByThread: new Map(), turnUsageByThread: new Map(), pendingUsageByThread: new Map(),
     usageFlushTimers: new Map(), turnStartingByThread: new Set(), pendingCodexSteeringByThread: new Map(),
+    queuedCommandIds: new Set<string>(),
+    persistTurnQueue: async () => {}, publishTurnQueueUpdated: async () => {},
     externalHandoffCountByThread: new Map<string, number>(),
     activityItemsByThread: new Map(), activityOutputBuffers: new Map(), activityFlushTimers: new Map(),
     remoteDeltaBuffers: new Map(),
     pendingRequestTypes: new Map(), pendingAnswerMeta: new Map(),
     SEARCH_LIST_LIMIT: 100, SEARCH_MAX_PAGES: 20,
     normalizeContextUsage: () => undefined, normalizeTurnContextUsage: () => undefined, normalizeSessionContextUsage: () => undefined,
-    noteThreadProgress: () => {}, clearEngineDiffChunks: () => {}, captureTurnDiffBaseline: async () => {},
+    mergeContextUsage,
+    noteThreadProgress: () => {},
+    clearEngineDiffChunks: (threadId: string) => { clearDiffCalls.push(threadId); },
+    captureTurnDiffBaseline: async (threadId: string) => { baselineCalls.push(threadId); },
+    handleCommandImpl: async (_command: Record<string, any>) => {},
     preferTaskCwd: (...values: string[]) => values.find(Boolean) || "",
     codexRunInfo: async () => ({ engine: "codex" }),
     persistAndPublishRunInfo: async (threadId: string) => { events.push({ type: "turn.info", threadId }); },
     appendLocalActivity: () => {}, appendLocalActivityStage: () => {}, activityItemLabel: () => null,
     queueRemoteDelta: (threadId: string, _itemId: string, text: string) => { deltas.push({ threadId, text }); },
-    finishLocalActivity: () => {}, flushRemoteDeltas: async () => {}, publishTaskDiff: async () => {},
+    finishLocalActivity: () => {}, flushRemoteDeltas: async () => {},
+    publishTaskDiff: async (threadId: string) => { diffCalls.push(threadId); },
     publishThread: async (threadId: string) => { events.push({ type: "thread.snapshot", threadId }); },
     deleteLocalThread: async (threadId: string) => { deletedLocalThreadIds.push(threadId); },
     scheduleDrainTurnQueue: () => {}, scheduleEngineBusyStatus: () => {}, maybeReloadCodexAppServerWhenIdle: async () => {}, handleError: () => {},
@@ -96,6 +108,14 @@ function fixture() {
     , threadToSnapshot: adapter.threadToSnapshot,
     isTerminalTurnStatus: adapter.isTerminalTurnStatus
   };
+  Object.assign(context, {
+    handleCommandImpl: async (command: Record<string, any>) => {
+      commands.push(command);
+      const turnId = "next-" + commands.length;
+      context.activeTurnByThread.set(command.threadId, turnId);
+      events.push({ type: "turn.started", threadId: command.threadId, turnId, prompt: command.prompt });
+    }
+  });
   const functions = script.runInNewContext(context) as {
     handleCodexMessage(message: Record<string, any>): Promise<void>;
     listCodexThreadsForSync(options: { limit: number; query?: string }): Promise<Array<Record<string, any>>>;
@@ -115,8 +135,207 @@ function fixture() {
     retainExternalHandoff(threadId: string): number;
     releaseExternalHandoff(threadId: string): boolean;
   };
-  return { ...functions, context, events, deltas, threads, publicState, deletedLocalThreadIds };
+  return { ...functions, context, events, deltas, threads, publicState, deletedLocalThreadIds, commands, diffCalls, baselineCalls, clearDiffCalls };
 }
+
+describe("Codex priority task transitions", () => {
+  it("switches to a priority turn without reporting the intentional interruption as task completion", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "interrupting", interruptedTurnId: "parent-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work", model: "gpt-test", fast: true }
+    });
+    await f.handleCodexMessage({ method: "turn/completed", params: {
+      threadId: "parent", turn: { id: "parent-turn", status: "interrupted" }
+    } });
+    expect(f.events.filter((event) => event.type === "error" || event.type === "turn.completed")).toEqual([]);
+    expect(f.commands).toEqual([expect.objectContaining({ type: "turn.start", commandId: "queued-command", prompt: "Priority work", model: "gpt-test", fast: true })]);
+    expect(f.diffCalls).toEqual([]);
+    expect(f.events.some((event) => event.type === "turn.delta" && event.itemId === "stage:priority-switch")).toBe(true);
+    expect(f.context.pendingCodexSteeringByThread.get("parent")).toMatchObject({ phase: "priority", priorityTurnId: "next-1" });
+  });
+
+  it("resumes the original task without waiting for intermediate diff or snapshot sync", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "priority", interruptedTurnId: "original-turn", priorityTurnId: "parent-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    await f.handleCodexMessage({ method: "turn/completed", params: {
+      threadId: "parent", turn: { id: "parent-turn", status: "completed" }
+    } });
+    expect(f.diffCalls).toEqual([]);
+    expect(f.events.some((event) => event.type === "turn.completed")).toBe(false);
+    expect(f.commands).toEqual([expect.objectContaining({ type: "turn.start", prompt: expect.stringContaining("Continue the original task") })]);
+    expect(f.context.pendingCodexSteeringByThread.get("parent")).toMatchObject({ phase: "resuming", resumeTurnId: "next-1" });
+  });
+
+  it("does not hide real Codex failure while priority work is pending", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "interrupting", interruptedTurnId: "parent-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    await f.handleCodexMessage({ method: "turn/completed", params: {
+      threadId: "parent", turn: { id: "parent-turn", status: "failed", error: { message: "authentication failed" } }
+    } });
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "error", message: expect.stringContaining("authentication failed") }));
+  });
+
+  it("preserves the original diff baseline when the priority turn starts", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "priority", interruptedTurnId: "original-turn", priorityTurnId: "priority-turn", preserveDiffBaseline: true,
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    await f.handleCodexMessage({ method: "turn/started", params: { threadId: "parent", turn: { id: "priority-turn" } } });
+    expect(f.baselineCalls).toEqual([]);
+    expect(f.clearDiffCalls).toEqual([]);
+  });
+
+  it("keeps a native interrupted snapshot active while starting priority work", async () => {
+    const f = fixture();
+    f.context.activeTurnByThread.clear();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "priorityStarting", interruptedTurnId: "original-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    f.threads.set("parent", { ...f.threads.get("parent"), turns: [{ id: "original-turn", status: "interrupted" }] });
+    await f.publishThread("parent");
+    expect(f.events.find((event) => event.type === "thread.snapshot")).toMatchObject({ status: "active", activeTurnId: "original-turn" });
+  });
+
+  it("restores the queue and surfaces a real priority-start failure", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "interrupting", interruptedTurnId: "parent-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    f.context.handleCommandImpl = async () => { throw new Error("priority launch rejected"); };
+    await f.handleCodexMessage({ method: "turn/completed", params: {
+      threadId: "parent", turn: { id: "parent-turn", status: "interrupted" }
+    } });
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "error", message: expect.stringContaining("priority launch rejected") }));
+    expect(f.context.turnQueueByThread.get("parent")).toEqual([{ commandId: "queued-command", prompt: "Priority work" }]);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+  });
+
+  it("publishes completion and diff only after the resumed original turn finishes", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "resuming", interruptedTurnId: "original-turn", priorityTurnId: "priority-turn", resumeTurnId: "parent-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    await f.handleCodexMessage({ method: "turn/completed", params: {
+      threadId: "parent", turn: { id: "parent-turn", status: "completed" }
+    } });
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "turn.completed", turnId: "parent-turn", status: "completed" }));
+    expect(f.diffCalls).toEqual(["parent"]);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.commands).toEqual([]);
+  });
+
+  it("does not resume after the user cancels during the handover notification", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "interrupting", interruptedTurnId: "parent-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    f.context.publish = async (event) => {
+      f.events.push(event);
+      if (event.type === "turn.delta") f.context.pendingCodexSteeringByThread.delete("parent");
+    };
+    await f.handleCodexMessage({ method: "turn/completed", params: {
+      threadId: "parent", turn: { id: "parent-turn", status: "interrupted" }
+    } });
+    expect(f.commands).toEqual([]);
+  });
+
+  it("reports an original-task resume failure without re-enqueueing already executed priority work", async () => {
+    const f = fixture();
+    await f.context.taskStore.upsert({ threadId: "parent", providerSessionId: "parent", engine: "codex", title: "Task", cwd: "", status: "active", createdAt: 1, updatedAt: 1, messages: [] });
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "priority", interruptedTurnId: "original-turn", priorityTurnId: "parent-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    f.context.handleCommandImpl = async () => { throw new Error("resume launch rejected"); };
+    await f.handleCodexMessage({ method: "turn/completed", params: {
+      threadId: "parent", turn: { id: "parent-turn", status: "completed" }
+    } });
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "error", message: expect.stringContaining("resume launch rejected") }));
+    expect(f.context.turnQueueByThread.get("parent")).toBeUndefined();
+    expect(f.context.taskStore.get("parent")?.status).toBe("failed");
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+  });
+
+  it("keeps stored fallback snapshots active during a reconnect in the resume gap", async () => {
+    const f = fixture();
+    await f.context.taskStore.upsert({ threadId: "parent", providerSessionId: "parent", engine: "codex", title: "Task", cwd: "", status: "completed", createdAt: 1, updatedAt: 1, messages: [] });
+    f.context.activeTurnByThread.clear();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "resumingStarting", interruptedTurnId: "original-turn", priorityTurnId: "priority-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    await f.publishStoredTaskSnapshot("parent");
+    expect(f.events.find((event) => event.type === "thread.snapshot")).toMatchObject({ status: "active", activeTurnId: "priority-turn" });
+  });
+
+  it("does not let orphan reconciliation stop a task during the priority handover", async () => {
+    const f = fixture();
+    await f.context.taskStore.upsert({ threadId: "parent", providerSessionId: "parent", engine: "codex", title: "Task", cwd: "", status: "active", createdAt: 1, updatedAt: 1, messages: [] });
+    f.context.activeTurnByThread.clear();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "priorityStarting", interruptedTurnId: "original-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    f.threads.set("parent", { ...f.threads.get("parent"), turns: [{ id: "original-turn", status: "interrupted" }] });
+    expect(await f.reconcileOrphanedActiveTasks()).toBe(0);
+    expect(f.events.some((event) => event.type === "turn.completed")).toBe(false);
+  });
+
+  it.each([false, true])("clears a handover after Codex exits and restores priority work (starting reservation: %s)", async (reserved) => {
+    const f = fixture();
+    f.context.activeTurnByThread.clear();
+    if (reserved) f.context.turnStartingByThread.add("parent");
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "priorityStarting", interruptedTurnId: "original-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    await f.recoverAfterCodexAppServerExit("pipe closed");
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.context.turnStartingByThread.has("parent")).toBe(false);
+    expect(f.context.turnQueueByThread.get("parent")).toEqual([{ commandId: "queued-command", prompt: "Priority work" }]);
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "turn.completed", status: "failed" }));
+  });
+
+  it("does not requeue already started priority work after a Codex crash", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "priority", interruptedTurnId: "original-turn", priorityTurnId: "parent-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    await f.recoverAfterCodexAppServerExit("pipe closed");
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.context.turnQueueByThread.get("parent")).toBeUndefined();
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "turn.completed", status: "failed" }));
+  });
+
+  it("publishes final usage even when an intermediate completion is suppressed", async () => {
+    const f = fixture();
+    await f.context.taskStore.upsert({ threadId: "parent", providerSessionId: "parent", engine: "codex", title: "Task", cwd: "", status: "active", createdAt: 1, updatedAt: 1, messages: [] });
+    Object.assign(f.context, { normalizeContextUsage: () => ({ totalTokens: 123 }) });
+    f.context.pendingCodexSteeringByThread.set("parent", {
+      phase: "interrupting", interruptedTurnId: "parent-turn",
+      queued: { commandId: "queued-command", prompt: "Priority work" }
+    });
+    await f.handleCodexMessage({ method: "turn/completed", params: {
+      threadId: "parent", turn: { id: "parent-turn", status: "interrupted" }
+    } });
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "usage.updated", contextUsage: { totalTokens: 123 } }));
+    expect(f.context.taskStore.get("parent")?.contextUsage).toMatchObject({ totalTokens: 123 });
+    expect(f.events.some((event) => event.type === "turn.completed")).toBe(false);
+  });
+});
 
 describe("Codex subagent task visibility", () => {
   it("does not keep the coding engine busy for an empty durable queue marker", () => {
