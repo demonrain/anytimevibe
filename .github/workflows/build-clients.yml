@@ -2,9 +2,17 @@ name: Build desktop clients
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing release tag to rebuild and publish (empty = build only)'
+        required: false
+        type: string
   push:
     tags:
       - "v*"
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
 
 jobs:
   build:
@@ -19,7 +27,9 @@ jobs:
               apps/agent/release/*.exe
               apps/agent/release/*.blockmap
               apps/agent/release/latest.yml
-          - os: macos-latest
+          # Pin Intel to avoid ARM64 hosted-runner capacity shortages.
+          # package:mac still builds a universal Intel + Apple Silicon client.
+          - os: macos-15-intel
             command: package:mac
             artifact: macos-client
             path: |
@@ -32,6 +42,20 @@ jobs:
       ELECTRON_CACHE: ${{ github.workspace }}/.electron-cache
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+      - name: Validate release version
+        shell: bash
+        run: |
+          node <<'NODE'
+          const tag = process.env.RELEASE_TAG;
+          if (tag) {
+            if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('Invalid release tag: ' + tag);
+            const pkg = require('./apps/agent/package.json');
+            if (pkg.version !== tag.slice(1)) throw new Error('Package version does not match release tag: ' + tag);
+            console.log('Validated client release ' + tag);
+          }
+          NODE
       - uses: pnpm/action-setup@v4
         with:
           version: 10.17.1
@@ -64,10 +88,6 @@ jobs:
           exit 1
       # Workspace packages are gitignored under dist/; build protocol before packaging the agent.
       - run: pnpm --filter @anytimevibe/protocol build
-      - if: startsWith(github.ref, 'refs/tags/v')
-        run: node -e "const fs=require('fs');const file='apps/agent/package.json';const pkg=require('./'+file);pkg.version=process.env.RELEASE_VERSION.replace(/^v/,'');fs.writeFileSync(file,JSON.stringify(pkg,null,2)+'\n')"
-        env:
-          RELEASE_VERSION: ${{ github.ref_name }}
       - run: pnpm --filter @anytimevibe/agent ${{ matrix.command }}
       - uses: actions/upload-artifact@v4
         with:
@@ -76,7 +96,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -84,6 +104,8 @@ jobs:
     steps:
       # gh release create needs a git checkout for repository context.
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -99,16 +121,17 @@ jobs:
             echo "No release assets found under release-assets/"
             exit 1
           fi
-          echo "Publishing ${#assets[@]} asset(s) to ${GITHUB_REF_NAME}:"
+          echo "Publishing ${#assets[@]} asset(s) to ${RELEASE_TAG}:"
           printf ' - %s\n' "${assets[@]}"
 
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "Release ${GITHUB_REF_NAME} already exists; uploading assets..."
-            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; uploading assets..."
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           else
-            echo "Creating release ${GITHUB_REF_NAME}..."
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+            echo "Creating release ${RELEASE_TAG}..."
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --verify-tag \
               --generate-notes \
-              --title "随码 ${GITHUB_REF_NAME}" \
+              --title "随码 ${RELEASE_TAG}" \
               --latest
           fi
