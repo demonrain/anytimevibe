@@ -3,7 +3,7 @@ import type { CliEngine } from "@anytimevibe/protocol";
 import type { EngineUpgradeStep, EngineUpgradeTarget } from "./engine-upgrade";
 
 const packages: Partial<Record<CliEngine, string>> = {
-  codex: "@openai/codex", claude: "@anthropic-ai/claude-code", pi: "@earendil-works/pi-coding-agent"
+  codex: "@openai/codex", claude: "@anthropic-ai/claude-code", gemini: "@google/gemini-cli", pi: "@earendil-works/pi-coding-agent"
 };
 
 /** Target must first be resolved locally with resolveNpmEnginePrefix ownership verification. */

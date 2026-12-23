@@ -618,6 +618,8 @@ export async function detectAvailableEngines(options: {
   let grokPath = await resolveEngineBinary("grok");
   let cursorPath = await resolveEngineBinary("cursor");
   let antigravityPath = await resolveEngineBinary("antigravity");
+  const geminiPath = await resolveEngineBinary("gemini");
+  const geminiVersion = geminiPath ? (await runVersion(geminiPath, ["--version"]))?.match(/\b\d+\.\d+\.\d+[^\s]*/)?.[0] : undefined;
   let piPath = await resolveEngineBinary("pi");
   // Claude path/name is authoritative — do not run Cursor fingerprinting on it.
   if (claudePath && isCrossEngineBinary("claude", claudePath)) {
@@ -709,6 +711,11 @@ export async function detectAvailableEngines(options: {
             ? (antigravityRaw ? `agy 已找到（版本原文：${String(antigravityRaw).slice(0, 60)}）` : "agy 已找到但无法读取版本")
             : "未检测到 Antigravity CLI（agy），请安装并登录"
         })
+    },
+    {
+      engine: "gemini",
+      ready: Boolean(geminiPath),
+      ...(geminiVersion ? { version: geminiVersion } : { detail: geminiPath ? "无法读取 Gemini CLI 版本" : "请安装 @google/gemini-cli 并运行 gemini 登录" })
     },
     {
       engine: "pi",
@@ -807,6 +814,10 @@ export async function resolveEngineBinary(engine: Exclude<CliEngine, "codex">): 
       || (await resolveCommandPath(path.join(process.env.LOCALAPPDATA || "", "agy", "bin", process.platform === "win32" ? "agy.exe" : "agy")))
       || (await resolveCommandPath(path.join(home, ".local", "bin", process.platform === "win32" ? "agy.exe" : "agy")));
   }
+  if (engine === "gemini") {
+    if (process.env.GEMINI_COMMAND) return resolveCommandPath(process.env.GEMINI_COMMAND);
+    return (await resolveCommandPath("gemini")) || (await resolveCommandPath("gemini.cmd"));
+  }
   if (engine === "pi") {
     if (process.env.PI_COMMAND) {
       const hit = await resolveCommandPath(process.env.PI_COMMAND);
@@ -844,6 +855,7 @@ export function resolveEngineCommand(engine: Exclude<CliEngine, "codex">): strin
       || process.env.ANTIGRAVITY_COMMAND
       || (process.platform === "win32" ? "agy.exe" : "agy");
   }
+  if (engine === "gemini") return process.env.GEMINI_COMMAND || (process.platform === "win32" ? "gemini.cmd" : "gemini");
   if (engine === "pi") {
     return process.env.PI_COMMAND || (process.platform === "win32" ? "pi.cmd" : "pi");
   }

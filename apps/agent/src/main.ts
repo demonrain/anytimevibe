@@ -90,6 +90,8 @@ import { appendEngineDiffChunk, buildTurnDiff, captureTurnDiffBaseline, clearEng
 import { TaskStore } from "./cli/task-store";
 import type { StoredTask } from "./cli/types";
 import { CodexThreadRegistry } from "./cli/codex-threads";
+import { resolveRevealTarget } from "./cli/reveal";
+import { geminiSessionArgs } from "./cli/gemini";
 import { normalizeCliEngine, isHeadlessCliEngine, type BackendStreamEvent } from "./cli/types";
 import { handoffPermissionArgs, normalizePermissionMode } from "./cli/permission-args";
 import { ensureWorkspaceTrusted, ensureWorkspaceTrustedForAllEngines } from "./cli/workspace-trust";
@@ -1735,6 +1737,7 @@ function rendererHtml(): string {
     grok: vendorLogo("grok"),
     cursor: vendorLogo("cursor"),
     antigravity: vendorLogo("antigravity"),
+    gemini: vendorLogo("gemini"),
     pi: vendorLogo("pi")
   }).replace(/</g, "\\u003c");
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>随码</title><style>
@@ -1935,6 +1938,7 @@ function rendererHtml(): string {
     if(/^\\[grok\\]/i.test(title)) return 'grok';
     if(/^\\[cursor\\]/i.test(title)) return 'cursor';
     if(/^\\[antigravity\\]/i.test(title)) return 'antigravity';
+    if(/^\\[gemini\\]/i.test(title)) return 'gemini';
     if(/^\\[pi\\]/i.test(title)) return 'pi';
     return 'codex';
   }
@@ -1946,8 +1950,8 @@ function rendererHtml(): string {
   I18N['zh-CN'].logClose='关闭';
   I18N['zh-CN'].uninstallCli='卸载';
   I18N.en.uninstallCli='Uninstall';
-  I18N['zh-CN'].stepEnvDesc=I18N['zh-CN'].stepEnvDesc.replace('Antigravity','Antigravity / Pi');
-  I18N.en.stepEnvDesc=I18N.en.stepEnvDesc.replace('Antigravity CLI','Antigravity / Pi CLI');
+  I18N['zh-CN'].stepEnvDesc=I18N['zh-CN'].stepEnvDesc.replace('Antigravity','Antigravity / Gemini CLI / Pi');
+  I18N.en.stepEnvDesc=I18N.en.stepEnvDesc.replace('Antigravity CLI','Antigravity / Gemini CLI / Pi CLI');
   var locale=(function(){try{return localStorage.getItem('anytimevibe-locale')==='en'?'en':'zh-CN';}catch(e){return 'zh-CN';}})();
   function t(key){return (I18N[locale]&&I18N[locale][key])||I18N.en[key]||key}
   var activeTab=(function(){try{return localStorage.getItem('anytimevibe-tab')||'guide';}catch(e){return 'guide';}})();
@@ -2089,7 +2093,7 @@ function rendererHtml(): string {
     }catch(e){ return ''; }
   }
   function engineLabel(engine){
-    return {codex:'Codex CLI',claude:'Claude Code',grok:'Grok Build',cursor:'Cursor Agent',antigravity:'Antigravity',pi:'Pi'}[engine]||engine||'';
+    return {codex:'Codex CLI',claude:'Claude Code',grok:'Grok Build',cursor:'Cursor Agent',antigravity:'Antigravity',gemini:'Gemini CLI',pi:'Pi'}[engine]||engine||'';
   }
   function maintenanceIsRunning(state){
     var operation=state.engineManagement&&state.engineManagement.operation;
@@ -2164,7 +2168,7 @@ function rendererHtml(): string {
       }
       if(environment){
         var engineExtra=engines.filter(function(item){return item.engine!=='codex';}).map(function(item){
-          var label=item.engine==='claude'?'Claude Code':item.engine==='cursor'?'Cursor Agent':item.engine==='antigravity'?'Antigravity':item.engine==='pi'?'Pi':item.engine==='grok'?'Grok Build':'Codex';
+          var label=item.engine==='claude'?'Claude Code':item.engine==='cursor'?'Cursor Agent':item.engine==='antigravity'?'Antigravity':item.engine==='gemini'?'Gemini CLI':item.engine==='pi'?'Pi':item.engine==='grok'?'Grok Build':'Codex';
           var versionText=item.version||item.detail||(item.ready?(locale==='en'?'Ready':'就绪'):(locale==='en'?'Not installed':'未安装'));
           if(item.ready&&item.version&&item.latestVersion){
             versionText=item.updateAvailable
@@ -2283,10 +2287,10 @@ function rendererHtml(): string {
       var hay=((task.title||'')+' '+(task.cwd||'')+' '+(task.status||'')+' '+(eng||'')).toLowerCase();
       return hay.indexOf(q)>=0;
     });
-    var counts={codex:0,claude:0,grok:0,cursor:0,antigravity:0,pi:0};
+    var counts={codex:0,claude:0,grok:0,cursor:0,antigravity:0,gemini:0,pi:0};
     lastTasks.forEach(function(task){ var e=detectEngine(task); if(counts[e]!=null) counts[e]+=1; });
     var filterBar='<div class="engine-filter" role="toolbar" aria-label="engine filter">'
-      +['codex','claude','grok','cursor','antigravity','pi'].map(function(eng){
+      +['codex','claude','grok','cursor','antigravity','pi','gemini'].map(function(eng){
         return '<button type="button" class="engine-filter-btn'+(engineFilter===eng?' active':'')+'" data-engine-filter="'+eng+'" title="'+eng+' · '+counts[eng]+'">'
           +engineLogo(eng)+'<span>'+counts[eng]+'</span></button>';
       }).join('')
@@ -2393,7 +2397,7 @@ function rendererHtml(): string {
     if((el=document.querySelector('#recheck'))&&api) el.addEventListener('click',function(){
       el.disabled=true;
       detailDismissedText='';
-      setStatusDetail(locale==='en'?'Detecting Node / Codex / Claude / Grok / Cursor / Antigravity / Pi…':'正在检测 Node / Codex / Claude / Grok / Cursor / Antigravity / Pi…');
+      setStatusDetail(locale==='en'?'Detecting Node / Codex / Claude / Grok / Cursor / Antigravity / Gemini CLI / Pi…':'正在检测 Node / Codex / Claude / Grok / Cursor / Antigravity / Gemini CLI / Pi…');
       Promise.resolve(api.checkEnvironment()).then(function(state){
         if(state) paint(state);
       }).catch(function(error){
@@ -4163,7 +4167,12 @@ async function installPiCli(): Promise<void> {
   throw new Error("当前系统暂不支持一键安装 Pi CLI。");
 }
 
-async function installEnvironment(target: "node" | "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi"): Promise<void> {
+async function installEnvironment(target: "node" | "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi" | "gemini"): Promise<void> {
+  if (target === "gemini") {
+    await getEngineMaintenance().execute({ type: "host.engine.install", commandId: crypto.randomUUID(), cliEngine: target });
+    updateState({ detail: "请在终端运行 gemini 完成首次登录。" });
+    return;
+  }
   if (target === "node") {
     if (process.platform === "win32") {
       await installNodeOnWindows();
@@ -4222,14 +4231,14 @@ async function installEnvironment(target: "node" | "codex" | "claude" | "grok" |
 }
 
 /** Upgrade an already-installed coding CLI using the system/Clash proxy. */
-async function updateEnvironment(target: "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi"): Promise<void> {
+async function updateEnvironment(target: "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi" | "gemini"): Promise<void> {
   const labels: Record<typeof target, string> = {
     codex: "Codex CLI",
     claude: "Claude Code",
     grok: "Grok Build",
     cursor: "Cursor Agent",
     antigravity: "Antigravity",
-    pi: "Pi CLI"
+    gemini: "Gemini CLI", pi: "Pi CLI"
   };
   updateState({ detail: `正在升级 ${labels[target]}（已注入本机系统代理，完成后自动重新检测）…` });
 
@@ -5944,6 +5953,7 @@ async function runHeadlessTaskTurn(options: {
           ? "错误：Claude 任务失败（已保留上方模型输出）。请检查登录与模型配置。"
           : options.engine === "cursor"
             ? "错误：Cursor 任务失败（已保留上方模型输出）。请确认 agent 登录 / CURSOR_API_KEY。"
+            : options.engine === "gemini" ? "错误：Gemini CLI 任务失败，请检查登录、模型和权限设置。"
             : options.engine === "antigravity"
               ? "错误：Antigravity 任务失败（已保留上方模型输出）。请确认 agy 已登录。"
               : "错误：Grok 任务失败（已保留上方模型输出）。请检查本机 Grok CLI 状态。";
@@ -5972,6 +5982,7 @@ async function runHeadlessTaskTurn(options: {
           ? "错误：Claude 任务失败。请确认本机已安装 Claude Code 并登录；若提示模型已下线，请设置环境变量 CLAUDE_MODEL（例如 claude-opus-4-7）或在 Claude CLI 中切换模型。"
           : options.engine === "cursor"
             ? "错误：Cursor 任务失败。请确认已安装 Cursor Agent CLI（agent）并登录（agent login 或设置 CURSOR_API_KEY）；勿与 Grok 的 agent 命令混淆。"
+            : options.engine === "gemini" ? "错误：Gemini CLI 任务失败，请检查登录、模型和权限设置。"
             : options.engine === "antigravity"
               ? "错误：Antigravity 任务失败。请确认本机已安装 agy 并登录（先运行一次交互式 agy）。"
               : "错误：Grok 任务失败。请确认本机已安装 Grok Build 并已登录。"
@@ -6180,6 +6191,24 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
       scheduleDrainAllTurnQueues();
       void maybeReloadCodexAppServerWhenIdle().catch(handleError);
     }
+    return;
+  }
+  if (command.type === "host.file.reveal") {
+    let error: string | undefined;
+    try {
+      const task = taskStore.get(command.threadId);
+      const cwd = task?.cwd || publicState.tasks.find(item => item.threadId === command.threadId)?.cwd;
+      if (!cwd) throw new Error("任务目录不可用，请刷新任务。");
+      const target = await resolveRevealTarget(cwd, command.path);
+      if (target.directory && !(process.platform === "darwin" && path.extname(target.path))) {
+        const failure = await shell.openPath(target.path);
+        if (failure) throw new Error(failure);
+      } else shell.showItemInFolder(target.path);
+    } catch (cause) {
+      error = (cause instanceof Error ? cause.message : String(cause)).slice(0, 500);
+    }
+    await publish({type:"host.file.revealed", commandId:command.commandId, eventId:crypto.randomUUID(),
+      occurredAt:new Date().toISOString(), ...(error ? { error } : {})}, false);
     return;
   }
   if (command.type === "host.directory.pick") {
@@ -6775,7 +6804,7 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
         nodeInstalled: publicState.environment.nodeInstalled,
         ...(publicState.environment.nodeVersion ? { nodeVersion: publicState.environment.nodeVersion } : {}),
         workspaces: config.workspaces,
-        directoryBrowsing: true,
+        directoryBrowsing: true, fileReveal: true,
         cliEngine: taskStore.getDefaultEngine(),
         availableEngines: publicState.availableEngines,
         engineCapabilities: publicState.engineCapabilities,
@@ -7565,6 +7594,7 @@ function publishAgentMeta(fields: {
   grokVersion?: string;
   cursorVersion?: string;
   antigravityVersion?: string;
+  geminiVersion?: string;
   piVersion?: string;
   platform?: string;
   agentVersion?: string;
@@ -7577,6 +7607,7 @@ function publishAgentMeta(fields: {
       || fields.grokVersion != null
       || fields.cursorVersion != null
       || fields.antigravityVersion != null
+      || fields.geminiVersion != null
       || fields.piVersion != null;
     socket.send(JSON.stringify({
       type: "agent.meta",
@@ -7590,6 +7621,7 @@ function publishAgentMeta(fields: {
           grokVersion: fields.grokVersion ?? resolveReportedEngineVersion("grok"),
           cursorVersion: fields.cursorVersion ?? resolveReportedEngineVersion("cursor"),
           antigravityVersion: fields.antigravityVersion ?? resolveReportedEngineVersion("antigravity"),
+          geminiVersion: fields.geminiVersion ?? resolveReportedEngineVersion("gemini"),
           piVersion: fields.piVersion ?? resolveReportedEngineVersion("pi")
         }
         : {}),
@@ -7737,7 +7769,7 @@ async function publishHostStatus(options: { refresh?: boolean } = {}): Promise<v
     nodeInstalled: publicState.environment.nodeInstalled,
     ...(publicState.environment.nodeVersion ? { nodeVersion: publicState.environment.nodeVersion } : {}),
     workspaces: config.workspaces,
-    directoryBrowsing: true,
+    directoryBrowsing: true, fileReveal: true,
     cliEngine: taskStore.getDefaultEngine(),
     availableEngines: publicState.availableEngines,
     engineCapabilities: publicState.engineCapabilities,
@@ -7938,7 +7970,7 @@ async function resolveEngineUpgradeTarget(engine: CliEngine, version: string | u
 }
 
 async function resolveEngineInstallTarget(engine: CliEngine) {
-  if (engine === "codex" || engine === "claude" || engine === "pi") {
+  if (engine === "codex" || engine === "claude" || engine === "pi" || engine === "gemini") {
     await applyLoginPathToProcess();
     const npm = await npmExecutable();
     if (!npm) throw new Error(`${engine} 远程安装需要先安装 Node.js 和 npm。`);
@@ -8736,12 +8768,12 @@ async function listCodexThreadsForSync(options: {
 /** Publish up to `limit` recent non-Codex tasks for each multi-CLI engine. */
 async function publishRecentMultiCliSnapshots(limit: number, query?: string): Promise<number> {
   const q = query?.trim().toLowerCase() ?? "";
-  const counts: Record<"claude" | "grok" | "cursor" | "antigravity" | "pi", number> = {
+  const counts: Record<"claude" | "grok" | "cursor" | "antigravity" | "pi" | "gemini", number> = {
     claude: 0,
     grok: 0,
     cursor: 0,
     antigravity: 0,
-    pi: 0
+    gemini: 0, pi: 0
   };
   const toPublish: string[] = [];
   // Scan enough of the index to fill `limit` per engine; publish still caps per engine.
@@ -9152,6 +9184,14 @@ async function relayTaskToCli(threadId: string): Promise<void> {
     return;
   }
 
+  if (engine === "gemini") {
+    const binary = await resolveEngineBinary(engine);
+    if (!binary) throw new Error("请先安装 Gemini CLI 并运行 gemini 登录。");
+    const args = geminiSessionArgs({ threadId, providerSessionId, model: stored?.model, permissionMode });
+    await openHandoffTerminal(accessCwd, process.platform === "win32" ? formatWinCliCommand(binary, args)
+      : [binary, ...args].map(shellQuote).join(" "), "inject");
+    return;
+  }
   if (engine === "pi") {
     const binary = await resolveEngineBinary("pi");
     if (!binary) throw new Error("未找到 Pi CLI（pi），无法接力。安装：npm install -g --ignore-scripts @earendil-works/pi-coding-agent");
@@ -9970,7 +10010,7 @@ async function recheckLocalEnvironment(): Promise<typeof publicState> {
     codexVersion: environment.codexVersion || publicState.codexVersion,
     status: statusForEngineAvailability({ environment, engines: availableEngines, paired }),
     detail: !ready
-      ? "未检测到可用编码引擎。请安装 Codex / Claude Code / Grok Build / Cursor / Antigravity / Pi 任意一种后重试。"
+      ? "未检测到可用编码引擎。请安装 Codex / Claude Code / Grok Build / Cursor / Antigravity / Gemini CLI / Pi 任意一种后重试。"
       : `环境检测完成：${readyLabels || "就绪"}${paired ? "。主机引擎能力已同步到网页。" : "。"}${
         !environment.codexCompatible ? "（未安装 Codex 也可连接中继）" : ""
       }`
@@ -9989,14 +10029,14 @@ async function recheckLocalEnvironment(): Promise<typeof publicState> {
 }
 
 async function uninstallEnvironment(target: CliEngine, locale: string = "zh-CN"): Promise<typeof publicState> {
-  if (!["codex", "claude", "grok", "cursor", "antigravity", "pi"].includes(target)) {
+  if (!["codex", "claude", "grok", "cursor", "antigravity", "pi", "gemini"].includes(target)) {
     throw new Error("未知的卸载目标");
   }
   const release = reserveClientOperation();
   let confirmed = false;
   try {
     const english = locale === "en";
-    const labels: Record<CliEngine, string> = { codex: "Codex CLI", claude: "Claude Code", grok: "Grok Build", cursor: "Cursor Agent", antigravity: "Antigravity", pi: "Pi" };
+    const labels: Record<CliEngine, string> = { codex: "Codex CLI", claude: "Claude Code", grok: "Grok Build", cursor: "Cursor Agent", antigravity: "Antigravity", gemini: "Gemini CLI", pi: "Pi" };
     const options: Electron.MessageBoxOptions = {
       type: "warning",
       title: english ? "Uninstall coding engine" : "卸载编码引擎",
@@ -10092,8 +10132,8 @@ function registerIpc(): void {
   });
   ipcMain.handle("agent:check-environment", async () => withClientOperation(recheckLocalEnvironment));
   ipcMain.handle("agent:uninstall-environment", async (_event, target: CliEngine, locale?: string) => uninstallEnvironment(target, locale));
-  ipcMain.handle("agent:install-environment", async (_event, target: "node" | "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi") => {
-    if (target !== "node" && target !== "codex" && target !== "claude" && target !== "grok" && target !== "cursor" && target !== "antigravity" && target !== "pi") {
+  ipcMain.handle("agent:install-environment", async (_event, target: "node" | "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi" | "gemini") => {
+    if (target !== "node" && target !== "codex" && target !== "claude" && target !== "grok" && target !== "cursor" && target !== "antigravity" && target !== "pi" && target !== "gemini") {
       throw new Error("未知的安装目标");
     }
     const release = reserveClientOperation();
@@ -10119,8 +10159,8 @@ function registerIpc(): void {
     }
     return publicState;
   });
-  ipcMain.handle("agent:update-environment", async (_event, target: "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi") => {
-    if (target !== "codex" && target !== "claude" && target !== "grok" && target !== "cursor" && target !== "antigravity" && target !== "pi") {
+  ipcMain.handle("agent:update-environment", async (_event, target: "codex" | "claude" | "grok" | "cursor" | "antigravity" | "pi" | "gemini") => {
+    if (target !== "codex" && target !== "claude" && target !== "grok" && target !== "cursor" && target !== "antigravity" && target !== "pi" && target !== "gemini") {
       throw new Error("未知的升级目标");
     }
     const release = reserveClientOperation();

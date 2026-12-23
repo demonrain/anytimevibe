@@ -1673,16 +1673,31 @@ export async function discoverEngineCapabilities(options: { engine?: CliEngine; 
     grok: discoverGrokCapability,
     cursor: discoverCursorCapability,
     antigravity: discoverAntigravityCapability,
+    gemini: async () => {
+      let configured = process.env.GEMINI_MODEL?.trim();
+      if (!configured) {
+        try {
+          const settings = JSON.parse(await readText(path.join(os.homedir(), ".gemini", "settings.json")) || "{}");
+          if (typeof settings.model?.name === "string") configured = settings.model.name.trim();
+        } catch { /* CLI defaults */ }
+      }
+      const ids = new Set([configured || "auto", "auto", "pro", "flash", "flash-lite"]);
+      return {
+        engine: "gemini", currentModel: configured || "auto", reasoningEfforts: [],
+        models: Array.from(ids, id => ({ id, label: id })),
+        modelCatalogSource: configured ? "config" : "fallback", modelCatalogCheckedAt: new Date().toISOString()
+      };
+    },
     pi: discoverPiCapability
   };
   const engines: CliEngine[] = options.engine
     ? [options.engine]
-    : ["codex", "claude", "grok", "cursor", "antigravity", "pi"];
+    : ["codex", "claude", "grok", "cursor", "antigravity", "pi", "gemini"];
   const refreshed = await Promise.all(engines.map((engine) => discoverers[engine]()));
   const byEngine = new Map(lastDiscoveredCapabilities.map((item) => [item.engine, item]));
   for (const capability of refreshed) byEngine.set(capability.engine, capability);
   if (!options.engine || lastDiscoveredCapabilities.length) {
-    lastDiscoveredCapabilities = ["codex", "claude", "grok", "cursor", "antigravity", "pi"]
+    lastDiscoveredCapabilities = ["codex", "claude", "grok", "cursor", "antigravity", "pi", "gemini"]
       .map((engine) => byEngine.get(engine as CliEngine))
       .filter((item): item is EngineCapability => Boolean(item));
   }

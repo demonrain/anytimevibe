@@ -7,7 +7,7 @@
 ![Latest tag](https://img.shields.io/github/v/tag/demonrain/anytimevibe?sort=semver&style=flat-square)
 ![Node.js](https://img.shields.io/badge/Node.js-22%2B-3c873a?style=flat-square)
 
-**Run Codex, Claude Code, Grok Build, Cursor Agent, Google Antigravity, or Pi on your own machine—and keep the task moving from your phone. Not a remote desktop. Not a cloud that holds your source or API keys.**
+**Run Codex, Claude Code, Grok Build, Cursor Agent, Google Antigravity, Gemini CLI, or Pi on your own machine—and keep the task moving from your phone. Not a remote desktop. Not a cloud that holds your source or API keys.**
 
 ## 35-second overview
 
@@ -38,7 +38,7 @@
 | --- | --- |
 | 1 | [Download the Windows / macOS Agent](https://github.com/demonrain/anytimevibe/releases/latest), install it, and install and sign in to a coding engine |
 | 2 | Open the [demo site](https://vibe.demonrain.top/) or your self-hosted Web PWA, sign in, and enter the pairing code from the agent |
-| 3 | Browse and select a folder on the paired computer, create a task with **Codex / Claude Code / Grok Build / Cursor Agent / Google Antigravity / Pi**, then follow progress and approve from your phone |
+| 3 | Browse and select a folder on the paired computer, create a task with **Codex / Claude Code / Grok Build / Cursor Agent / Google Antigravity / Gemini CLI / Pi**, then follow progress and approve from your phone |
 
 Self-host the relay via [Docker deployment](#docker-deployment). Local development: [docs/LOCAL_DEV.md](docs/LOCAL_DEV.md).
 
@@ -46,7 +46,7 @@ Self-host the relay via [Docker deployment](#docker-deployment). Local developme
 
 1. **Task-native remote, not full desktop control** — stream replies, status, approvals, and diffs without babysitting a remote screen.
 2. **Engines stay on your PC** — the Agent runs installed CLIs locally; source, keys, and session files never go to the relay as plaintext.
-3. **One workbench for six engines** — each task keeps its engine and native session; filter, hand off, and resume across browsers.
+3. **One workbench for seven engines** — each task keeps its engine and native session; filter, hand off, and resume across browsers.
 
 ## Why not just SSH, remote desktop, or Tailscale?
 
@@ -54,7 +54,7 @@ Self-host the relay via [Docker deployment](#docker-deployment). Local developme
 | --- | --- | --- | --- | --- |
 | Phone UX | Task cards, streaming, approval buttons | Tiny terminal | Full desktop | Connectivity only |
 | Code & secrets | Stay local; relay stores encrypted envelopes | Depends on you | Larger GUI attack surface | No task/approval layer |
-| Multi-CLI | Codex / Claude / Grok / Cursor / Antigravity / Pi in one list | You switch tools | You open windows | N/A |
+| Multi-CLI | Codex / Claude / Grok / Cursor / Antigravity / Gemini CLI / Pi in one list | You switch tools | You open windows | N/A |
 | Best for | Continue coding tasks away from the desk | Ops & scripts | Full GUI work | Secure networking |
 
 AnytimeVibe does **not** replace SSH or RDP. Use “Handoff to computer” when you need a full native CLI. It fills the gap between leaving your desk and still driving local AI coding agents.
@@ -68,14 +68,14 @@ AnytimeVibe does **not** replace SSH or RDP. Use “Handoff to computer” when 
 ## Core workflow
 
 1. Sign in to the Web PWA, choose a paired computer, and browse its folders in “New task” to select a task directory.
-2. Choose Codex, Claude Code, Grok Build, Cursor Agent, Google Antigravity, or Pi and a matching permission mode. Leave the title blank to derive it from the task description.
+2. Choose Codex, Claude Code, Grok Build, Cursor Agent, Google Antigravity, Gemini CLI, or Pi and a matching permission mode. Leave the title blank to derive it from the task description.
 3. The Agent starts the selected local CLI and streams stages, replies, and status.
 4. For a full terminal, hand off to the provider-native session on the computer.
 
 ## Features (summary)
 
 - Multi-user isolation, multi-host pairing, and a web picker for folders on the paired computer.
-- Six engines, streaming output, permission mapping, native session handoff.
+- Seven engines, streaming output, permission mapping, native session handoff.
 - Task list ordered by last activity; filter by engine and view the actual directory and current Git branch.
 - Web Push for approvals/completion; multi-browser host-key authorization.
 - Client environment detection, install helpers, auto-update.
@@ -92,6 +92,11 @@ Boundary: CLI capabilities differ and are mapped into one UX. Folder browsing se
 | Cursor Agent | `agent -p --output-format stream-json --stream-partial-output` | Propose only, Apply changes, Full auto | Binds `--workspace` and hands off with `agent --resume` |
 | Antigravity | `agy -p --output-format stream-json` | Sandbox (`--sandbox`), Plan (`--mode plan`), Accept edits (`--mode accept-edits`), Skip permissions (`--dangerously-skip-permissions`) | Imports `~/.gemini/antigravity-cli/brain` and hands off with `agy --conversation <id>` |
 | Pi | `pi --mode rpc --approve` | Read-only tools, approval, or full access mapped to Pi tools | Imports `~/.pi/agent/sessions`, resumes with `--session <id>`, and supports native CLI handoff |
+| Gemini CLI | `gemini --output-format stream-json` | `plan` / `default` / `auto_edit` / `yolo` | Resumes and hands off with `gemini --resume <id>` |
+
+Install with `npm install -g @google/gemini-cli`, then run `gemini` once on the host to sign in. Headless mode cannot answer interactive approval prompts. The model picker uses local settings and CLI aliases.
+
+On desktop, click a file name or path in a reply to reveal it on the task host. Confirm the computer first. Only remember it for this tab if it is this PC.
 
 The task dialog only enables engines detected as ready on the selected host. Claude, Grok, Cursor, and Antigravity models can be overridden with `CLAUDE_MODEL`, `ANTHROPIC_MODEL`, `GROK_MODEL`, `XAI_MODEL`, `CURSOR_MODEL`, or `AGY_MODEL`/`ANTIGRAVITY_MODEL`; otherwise each CLI keeps its local default (Cursor defaults to Composer 2.5). Cursor and Antigravity also support per-model Effort (thinking depth), and Cursor supports Fast mode where available; override the binary with `CURSOR_COMMAND` / `CURSOR_AGENT_COMMAND` or `AGY_COMMAND`.
 
@@ -126,7 +131,7 @@ flowchart LR
 | Relay | Node.js, Fastify 5, WebSocket, Zod, Argon2id, Web Push | Authentication, isolation, online routing, encrypted event storage, and notifications |
 | Database | PostgreSQL 16 | Accounts, sessions, hosts, pairing records, Push subscriptions, and encrypted event metadata |
 | Desktop Agent | Electron 36, WebSocket, electron-updater | Tray app, pairing, six-engine detection, local session import, updates, and process management |
-| Multi-engine adapters | Codex app-server, Claude stream-json, Grok streaming-json, Cursor stream-json, Antigravity stream-json, Pi RPC | Engine selection, permission mapping, streaming events, session resume, interruption, and native CLI handoff |
+| Multi-engine adapters | Codex app-server, Claude stream-json, Grok streaming-json, Cursor stream-json, Antigravity stream-json, Gemini stream-json, Pi RPC | Engine selection, permission mapping, streaming events, session resume, interruption, and native CLI handoff |
 | Operations | Docker Compose, Caddy 2.8 | Relay, Web, PostgreSQL, HTTPS, and automatic certificate renewal |
 
 ## Security Model
@@ -140,7 +145,7 @@ flowchart LR
 
 ## Quick Start
 
-Requirements: Node.js 22+, pnpm 10+, and Git. Docker Engine and Docker Compose are required for the production stack. The Agent host needs at least one authenticated engine: Codex CLI `0.144.x` / `0.145.x`, Claude Code CLI, Grok Build CLI, Cursor Agent CLI (`agent` / `cursor-agent`, sign in with `agent login`), Google Antigravity CLI (`agy`), or Pi CLI (`pi`, sign in through its normal provider setup).
+Requirements: Node.js 22+, pnpm 10+, and Git. Docker Engine and Docker Compose are required for the production stack. The Agent host needs at least one authenticated engine: Codex CLI `0.144.x` / `0.145.x`, Claude Code CLI, Grok Build CLI, Cursor Agent CLI (`agent` / `cursor-agent`, sign in with `agent login`), Google Antigravity CLI (`agy`), Gemini CLI (`gemini`), or Pi CLI (`pi`, sign in through its normal provider setup).
 
 ```bash
 git clone https://github.com/demonrain/anytimevibe.git

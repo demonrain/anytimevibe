@@ -1,3 +1,4 @@
+import { geminiSessionArgs, parseGeminiLine } from "./gemini";
 import { spawn, type ChildProcess } from "node:child_process";
 import { promises as fs, existsSync as fsExistsSync } from "node:fs";
 import os from "node:os";
@@ -165,6 +166,7 @@ function buildArgs(
   childEnv: NodeJS.ProcessEnv = process.env
 ): string[] {
   const args: string[] = [];
+  if (engine === "gemini") return ["--output-format", "stream-json", ...geminiSessionArgs(options)];
   if (engine === "claude") {
     // Prefer per-task model; fall back to env; never force offline "sonnet" aliases.
     const model = (
@@ -282,6 +284,7 @@ function headlessEndpoint(
   childEnv: NodeJS.ProcessEnv,
   override?: string
 ): string | undefined {
+  if (engine === "gemini") return sanitizeRunEndpoint(childEnv.GEMINI_BASE_URL || childEnv.GOOGLE_GENAI_BASE_URL || "");
   const configured = engine === "claude"
     ? [childEnv.ANTHROPIC_BASE_URL, childEnv.ANTHROPIC_API_URL, childEnv.CLAUDE_BASE_URL, childEnv.CLAUDE_API_URL]
     : engine === "grok"
@@ -1547,7 +1550,7 @@ export async function runHeadlessTurn(
     }
   }
   if (!command) {
-    const message = engine === "claude"
+    const message = engine === "gemini" ? "未找到 Gemini CLI，请安装 @google/gemini-cli 并登录" : engine === "claude"
       ? "未找到 Claude Code CLI，请安装并确保 claude 在 PATH 中"
       : engine === "cursor"
         ? "未找到 Cursor Agent CLI（agent / cursor-agent）。请执行官方安装脚本并登录：irm https://cursor.com/install?win32=true | iex"
@@ -1639,7 +1642,7 @@ export async function runHeadlessTurn(
     safeOnEvent({ type: "turn.started", threadId: options.threadId, turnId: options.turnId, prompt: options.prompt });
   }
   safeOnEvent({ type: "turn.info", threadId: options.threadId, turnId: options.turnId, runInfo: initialRunInfo });
-  const engineLabel = engine === "claude"
+  const engineLabel = engine === "gemini" ? "Gemini CLI" : engine === "claude"
     ? "Claude Code"
     : engine === "cursor"
       ? "Cursor Agent"
@@ -1672,7 +1675,8 @@ export async function runHeadlessTurn(
     stdio: ["pipe", "pipe", "pipe"]
   });
   try {
-    child.stdin?.end();
+    child.stdin?.on("error", () => { /* early CLI exit is handled below */ });
+    child.stdin?.end(engine === "gemini" ? options.prompt : undefined);
   } catch {
     // ignore
   }
@@ -1743,7 +1747,7 @@ export async function runHeadlessTurn(
           if (options.providerSessionId && !providerSessionId) clearProviderSession = true;
         }
       } else {
-        providerSessionId = captured || options.providerSessionId || options.threadId;
+        providerSessionId = engine === "gemini" ? (captured === options.threadId ? "" : captured) : (captured || options.providerSessionId || options.threadId);
       }
       resolve({
         providerSessionId,
@@ -1830,7 +1834,26 @@ export async function runHeadlessTurn(
     if (child.stdout) {
       child.stdout.setEncoding("utf8");
       createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
-        if (engine === "claude") handleClaudeLine(line, options, state, safeOnEvent);
+        const previousSession = state.sessionId;
+        if (engine === "gemini") {
+          state.lastProgressAt = Date.now();
+          const update = parseGeminiLine(line);
+          if (!update) return;
+          if (update.sessionId) state.sessionId = update.sessionId;
+          if (update.model) state.model = update.model;
+          if (update.text) {
+            state.sawAssistant = true;
+            state.text += update.text;
+            emitDelta(safeOnEvent, options, "assistant", "assistant", update.text);
+          }
+          if (update.stage) emitDelta(safeOnEvent, options, "stage:gemini", "stage", "\n… " + update.stage + "\n");
+          if (update.done) state.gotResult = true;
+          if (update.error) emitHeadlessErrorOnce(state, safeOnEvent, options, update.error);
+          if (update.usage) {
+            state.contextUsage = update.usage;
+            safeOnEvent({type:"usage", threadId:options.threadId, contextUsage:update.usage});
+          }
+        } else if (engine === "claude") handleClaudeLine(line, options, state, safeOnEvent);
         else if (engine === "cursor") handleCursorLine(line, options, state, safeOnEvent);
         else if (engine === "antigravity") handleAntigravityLine(line, options, state, safeOnEvent);
         else handleGrokLine(line, options, state, safeOnEvent);
@@ -1846,6 +1869,7 @@ export async function runHeadlessTurn(
         if (
           state.sessionId
           && state.sessionId !== options.providerSessionId
+          && (engine !== "gemini" || previousSession !== state.sessionId)
           && state.sessionId !== options.threadId
         ) {
           safeOnEvent({ type: "session", threadId: options.threadId, providerSessionId: state.sessionId });
@@ -1935,7 +1959,7 @@ export async function runHeadlessTurn(
       emitHeadlessErrorOnce(state, safeOnEvent, options, error.message);
       finish("failed");
     });
-    child.on("exit", (code, signal) => {
+    child.on(engine === "gemini" ? "close" : "exit", (code, signal) => {
       // Windows taskkill often reports null signal + non-zero code — honor interrupt flag.
       if (runMeta.interrupted || signal === "SIGTERM" || signal === "SIGINT" || signal === "SIGKILL") {
         // If we already got a Cursor result and force-killed, treat as completed.
@@ -1950,6 +1974,9 @@ export async function runHeadlessTurn(
         }
         finish("interrupted");
         return;
+      }
+      if (engine === "gemini" && !state.failed && (!state.gotResult || code !== 0)) {
+        emitHeadlessErrorOnce(state, safeOnEvent, options, "Gemini CLI 未正常结束（退出码 " + code + "），请检查登录与权限或查看详细输出。");
       }
       // Explicit parse/runtime failure always wins.
       if (state.failed) {

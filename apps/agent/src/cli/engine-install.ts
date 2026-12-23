@@ -14,7 +14,7 @@ export type EngineInstallTarget = {
 const NPM_PACKAGE_BY_ENGINE: Partial<Record<CliEngine, string>> = {
   codex: "@openai/codex",
   claude: "@anthropic-ai/claude-code",
-  pi: "@earendil-works/pi-coding-agent"
+  gemini: "@google/gemini-cli", pi: "@earendil-works/pi-coding-agent"
 };
 
 const VENDOR_INSTALLERS: Record<"cursor" | "grok" | "antigravity", { win: string; mac: string }> = {
@@ -57,7 +57,7 @@ function vendorSteps(engine: "cursor" | "grok" | "antigravity", platform: NodeJS
 }
 
 export function buildEngineInstallSteps(target: EngineInstallTarget): EngineUpgradeStep[] {
-  if (target.engine === "codex" || target.engine === "claude" || target.engine === "pi") return npmSteps(target);
+  if (target.engine === "codex" || target.engine === "claude" || target.engine === "pi" || target.engine === "gemini") return npmSteps(target);
   if (target.engine === "cursor" || target.engine === "grok" || target.engine === "antigravity") return vendorSteps(target.engine, target.platform);
   throw new Error(`${target.engine} 暂不支持远程安装。`);
 }

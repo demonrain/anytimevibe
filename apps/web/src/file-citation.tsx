@@ -1,3 +1,4 @@
+import { RevealName } from "./file-reveal";
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "./i18n/I18nProvider";
 import { copyText } from "./clipboard";
@@ -68,7 +69,7 @@ export function FileCitationCard({ path, purpose }: FileCitation) {
         <span className="md-file-citation-kind">{purpose === "output"
           ? (locale === "en" ? "Output file" : "输出文件")
           : (locale === "en" ? "Reference file" : "参考文件")}</span>
-        <span className="md-file-citation-name">{name}</span>
+        <span className="md-file-citation-name"><RevealName path={path}>{name}</RevealName></span>
         <span className="md-file-citation-path" title={path}>{path}</span>
         <span className="md-file-citation-hint">{locale === "en" ? "File on the task host · not a download link" : "任务主机上的文件 · 非下载链接"}</span>
         <span className="md-file-citation-status" role="status">{stateLabel}</span>

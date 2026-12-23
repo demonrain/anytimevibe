@@ -1006,6 +1006,15 @@ button.version-chip:disabled { cursor: default; }
 }
 .message-markdown a { color: var(--moss); font-weight: 700; text-decoration: underline; text-underline-offset: 2px; }
 /* Host filesystem paths (H:/…, /Users/…) — not navigable on the web origin. */
+.message-markdown button.md-reveal { display:inline; background:none; padding:0; border:none; color:var(--moss); font:inherit; text-align:left; text-decoration:underline dotted; text-underline-offset:3px; overflow-wrap:anywhere; cursor:pointer; }
+.message-markdown button.md-reveal:hover { text-decoration-style:solid; }
+.reveal-dialog { width:min(440px,90vw); border:1px solid #dce3db; border-radius:16px; background:#fffdf8; color:#17211b; padding:22px; box-shadow:0 12px 50px #17211b22; overflow-wrap:anywhere; }
+.reveal-dialog::backdrop { background:#17211b55; }
+.reveal-dialog p { font-size:14px; }
+.reveal-dialog div { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+.reveal-dialog button { border:1px solid #dce3db; border-radius:9px; padding:9px; background:white; color:var(--moss); cursor:pointer; }
+.reveal-dialog button:last-child, .reveal-notice { background:var(--moss); color:white; }
+.reveal-notice { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); z-index:100; max-width:80vw; padding:12px; border-radius:10px; overflow-wrap:anywhere; }
 .message-markdown .md-local-path {
   font-family: "Cascadia Code", Consolas, "Segoe UI Mono", monospace;
   font-size: .92em;

@@ -20,7 +20,7 @@ export type UpdateRelayOptions = {
 
 const PREFIX = "/api/agent";
 const ROOT_PACKAGES = [
-  "@openai/codex", "@anthropic-ai/claude-code", "@xai-official/grok", "@earendil-works/pi-coding-agent",
+  "@openai/codex", "@anthropic-ai/claude-code", "@xai-official/grok", "@earendil-works/pi-coding-agent", "@google/gemini-cli",
   // The official Claude launcher repair may install its native platform package directly.
   ...["win32-x64", "win32-arm64", "darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64", "linux-x64-musl", "linux-arm64-musl"].map((platform) => `@anthropic-ai/claude-code-${platform}`)
 ];

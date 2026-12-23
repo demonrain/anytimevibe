@@ -19,7 +19,7 @@ export type EngineUpgradeStep = { command: string; args: string[]; cwd?: string 
 const NPM_PACKAGE_BY_ENGINE: Partial<Record<CliEngine, string>> = {
   codex: "@openai/codex",
   claude: "@anthropic-ai/claude-code",
-  pi: "@earendil-works/pi-coding-agent"
+  gemini: "@google/gemini-cli", pi: "@earendil-works/pi-coding-agent"
 };
 
 function safeVersion(version: string | undefined): string {

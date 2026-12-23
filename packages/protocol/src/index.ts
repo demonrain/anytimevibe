@@ -8,7 +8,7 @@ export const PROTOCOL_VERSION = 1 as const;
  * Desktop agent has its own version (host.status.agentVersion); web no longer hard-requires equality.
  * Soft update prompts use the latest GitHub client release from the relay health endpoint.
  */
-export const PRODUCT_VERSION = "0.5.39";
+export const PRODUCT_VERSION = "0.5.40";
 /**
  * @deprecated Not a hard gate. Kept for older clients; web uses health.latestClientVersion instead.
  */
@@ -105,7 +105,7 @@ export const permissionModeSchema = z.enum([
 export type PermissionMode = z.infer<typeof permissionModeSchema>;
 
 /** Local coding CLI backend used by the desktop agent. */
-export const cliEngineSchema = z.enum(["codex", "claude", "grok", "cursor", "antigravity", "pi"]);
+export const cliEngineSchema = z.enum(["codex", "claude", "grok", "cursor", "antigravity", "pi", "gemini"]);
 export type CliEngine = z.infer<typeof cliEngineSchema>;
 export const CLI_ENGINES = cliEngineSchema.options;
 /** Headless print-mode CLIs (everything except Codex app-server). */
@@ -503,8 +503,14 @@ export const clientCommandSchema = z.discriminatedUnion("type", [
     type: z.literal("host.client.update"),
     action: z.enum(["check", "upgrade", "cancel"])
   }).strict(),
-  /** Open the desktop agent's native directory picker for a new task. */
+  /** Reveal a local file without launching it. */
   commandBase.extend({
+    type: z.literal("host.file.reveal"),
+    threadId: z.string().min(1).max(512),
+    path: z.string().min(1).max(8192)
+  }).strict(),
+  commandBase.extend({
+    /** Open the desktop agent's native directory picker for a new task. */
     type: z.literal("host.directory.pick"),
     path: z.string().trim().min(1).max(8192).optional()
   }),
@@ -557,6 +563,7 @@ export const agentEventSchema = z.discriminatedUnion("type", [
     workspaces: z.array(workspaceSchema),
     /** New tasks browse arbitrary local folders; no workspace allowlist setup is needed. */
     directoryBrowsing: z.boolean().optional(),
+    fileReveal: z.boolean().optional(),
     detail: z.string().optional(),
     /** Preferred coding CLI on this host. */
     cliEngine: cliEngineSchema.optional(),
@@ -581,6 +588,12 @@ export const agentEventSchema = z.discriminatedUnion("type", [
     engineQuotas: z.array(engineQuotaSchema),
     /** Optional human-readable summary when a query partially fails. */
     detail: z.string().trim().max(ENGINE_QUOTA_DETAIL_MAX).optional()
+  }),
+  eventBase.extend({
+    // Reply only to the initiating command.
+    type: z.literal("host.file.revealed"),
+    commandId: z.string().uuid(),
+    error: z.string().optional()
   }),
   eventBase.extend({
     ...taskDirectoryListingSchema.shape,

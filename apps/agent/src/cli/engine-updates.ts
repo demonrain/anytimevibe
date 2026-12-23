@@ -9,6 +9,7 @@ const NPM_PACKAGES: Partial<Record<CliEngine, { packageName: string; prereleaseT
   codex: { packageName: "@openai/codex" },
   claude: { packageName: "@anthropic-ai/claude-code", prereleaseTags: ["next"] },
   grok: { packageName: "@xai-official/grok" },
+  gemini: { packageName: "@google/gemini-cli" },
   pi: { packageName: "@earendil-works/pi-coding-agent" }
 };
 

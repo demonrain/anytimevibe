@@ -17,6 +17,10 @@ export function normalizePermissionMode(mode: PermissionMode | undefined | null)
 /** Flags for non-interactive / headless remote turns (must not block on TTY prompts). */
 export function headlessPermissionArgs(engine: CliEngine, mode: PermissionMode): string[] {
   const normalized = normalizePermissionMode(mode);
+  if (engine === "gemini") {
+    return ["--approval-mode", normalized === "read-only" ? "plan" : normalized === "full-access" ? "yolo"
+      : normalized === "approve-for-me" ? "auto_edit" : "default"];
+  }
   if (engine === "claude") {
     if (normalized === "full-access") {
       return ["--permission-mode", "bypassPermissions", "--dangerously-skip-permissions"];
@@ -76,6 +80,10 @@ export function headlessPermissionArgs(engine: CliEngine, mode: PermissionMode):
  */
 export function handoffPermissionArgs(engine: CliEngine, mode: PermissionMode | undefined | null): string[] {
   const normalized = normalizePermissionMode(mode);
+  if (engine === "gemini") {
+    return ["--approval-mode", normalized === "read-only" ? "plan" : normalized === "full-access" ? "yolo"
+      : normalized === "approve-for-me" ? "auto_edit" : "default"];
+  }
   if (engine === "codex") {
     const policy = codexPermissionParams(normalized);
     const args: string[] = [];

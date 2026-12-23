@@ -59,6 +59,7 @@ import { api, isApiConnectionError, retryApiRequest, websocketUrl } from "./api"
 import { useI18n } from "./i18n/I18nProvider";
 import { TaskDirectoryPicker } from "./TaskDirectoryPicker";
 import { MermaidDiagram, normalizeAssistantMarkdown } from "./markdown-display";
+import { RevealName, RevealProvider, remarkLocalPaths, pathFromLink } from "./file-reveal";
 import { FileCitationCard, fileCitationFromHref } from "./file-citation";
 import { copyText } from "./clipboard";
 import { buildSyncReplayUrl, startLiveSync } from "./sync-replay";
@@ -238,7 +239,7 @@ function pickerModelId(engine: CliEngine, modelId?: string): string {
   const raw = (modelId || "").trim();
   if (!raw) return "";
   const withoutWire = (raw.split("[")[0] || raw).trim();
-  if (engine === "pi") return withoutWire;
+  if (engine === "pi" || engine === "gemini") return withoutWire;
   return cursorModelBaseId(withoutWire) || withoutWire;
 }
 
@@ -302,7 +303,7 @@ function modelOptionsFromHost(
 function usesPerModelEffort(engine: CliEngine): boolean {
   // Cursor / Antigravity / Grok / Codex expose per-model effort lists.
   // Claude keeps a shared engine-level effort dropdown.
-  return engine === "cursor" || engine === "antigravity" || engine === "grok" || engine === "codex" || engine === "pi";
+  return engine === "cursor" || engine === "antigravity" || engine === "grok" || engine === "codex" || engine === "pi" || engine === "gemini";
 }
 
 function effortOptionsFromHost(
@@ -671,6 +672,8 @@ type HostRuntime = {
     error?: string;
   };
   directoryBrowsing?: boolean;
+  fileReveal?: boolean;
+  revealResult?: Extract<AgentEvent,{type:"host.file.revealed"}>;
   directoryListing?: Extract<AgentEvent, { type: "host.directory.listed" }>;
 };
 
@@ -881,7 +884,7 @@ function scrollWindowTop(): void {
 }
 
 function normalizeCliEngine(value: string | null | undefined): CliEngine {
-  if (value === "claude" || value === "grok" || value === "codex" || value === "cursor" || value === "antigravity" || value === "pi") {
+  if (value === "claude" || value === "grok" || value === "codex" || value === "cursor" || value === "antigravity" || value === "pi" || value === "gemini") {
     return value;
   }
   return "codex";
@@ -892,6 +895,7 @@ function cliEngineLabel(engine: CliEngine): string {
   if (engine === "grok") return "Grok Build";
   if (engine === "cursor") return "Cursor";
   if (engine === "antigravity") return "Antigravity";
+  if (engine === "gemini") return "Gemini CLI";
   if (engine === "pi") return "Pi";
   return "Codex";
 }
@@ -902,12 +906,13 @@ function assistantEngineBadge(engine: CliEngine): string {
   if (engine === "grok") return "GROK";
   if (engine === "cursor") return "CURSOR";
   if (engine === "antigravity") return "AGY";
+  if (engine === "gemini") return "GEM";
   if (engine === "pi") return "PI";
   return "CODEX";
 }
 
 function EngineLogo({ engine, size = 14, className = "" }: { engine: CliEngine; size?: number; className?: string }) {
-  const extension = engine === "pi" ? "svg" : "png";
+  const extension = engine === "pi" || engine === "gemini" ? "svg" : "png";
   return (
     <img
       className={`engine-logo ${className}`.trim()}
@@ -983,6 +988,12 @@ function permissionOptionsForEngine(engine: CliEngine, locale: "zh-CN" | "en"): 
           { value: "full-access", label: "跳过权限确认 (--dangerously-skip-permissions)" }
         ];
   }
+  if (engine === "gemini") return [
+    { value: "read-only", label: locale === "en" ? "Plan (read only)" : "计划模式（只读）" },
+    { value: "ask-for-approval", label: locale === "en" ? "Default (no interactive approvals)" : "默认（不支持远程交互审批）" },
+    { value: "approve-for-me", label: locale === "en" ? "Auto-edit" : "自动批准编辑" },
+    { value: "full-access", label: locale === "en" ? "Full access (YOLO)" : "完全访问（YOLO）" }
+  ];
   if (engine === "pi") {
     return locale === "en"
       ? [
@@ -1299,7 +1310,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 }
 
 /** Stable markdown config — recreating these every render forces ReactMarkdown to re-walk the tree. */
-const MARKDOWN_REMARK_PLUGINS = [remarkGfm];
+const MARKDOWN_REMARK_PLUGINS = [remarkGfm, remarkLocalPaths];
 function singleMarkdownChild(children: ReactNode): ReactNode {
   return Array.isArray(children) && children.length === 1 ? children[0] : children;
 }
@@ -1310,6 +1321,8 @@ const MARKDOWN_COMPONENTS: any = {
     const rawHref = String(href ?? "").trim();
     const fileCitation = fileCitationFromHref(rawHref);
     if (fileCitation) return <FileCitationCard {...fileCitation} />;
+    const target = pathFromLink(rawHref);
+    if (target) return <RevealName path={target}>{children}</RevealName>;
     const label = childrenToPlainText(children).trim();
     // Local path as href, or link text that is clearly a filesystem path with a bad/relative href.
     if (
@@ -1964,7 +1977,7 @@ const ConversationComposer = memo(function ConversationComposer({
           />
         </label>
       )}
-      <label className="composer-permission">
+      {taskEngine !== "gemini" && <label className="composer-permission">
         {taskEngine === "cursor" || taskEngine === "antigravity" || taskEngine === "pi" ? "Effort" : (locale === "en" ? "Effort" : "推理强度")}
         <select
           value={reasoningEffort}
@@ -1975,7 +1988,7 @@ const ConversationComposer = memo(function ConversationComposer({
           {!effortOptions.length && <option value="">—</option>}
           {effortOptions.map((option) => <option key={option} value={option}>{option}</option>)}
         </select>
-      </label>
+      </label>}
       <label className="composer-permission">
         {currentPermissionLabel}
         <select value={permissionMode} onChange={(event) => onPermissionModeChange(normalizePermissionMode(event.target.value))}>
@@ -2188,6 +2201,7 @@ export function reduceEvent(
     else delete next.nodeVersion;
     next.workspaces = event.workspaces;
     next.directoryBrowsing = event.directoryBrowsing === true;
+    next.fileReveal = event.fileReveal === true;
     next.hostStatusAt = event.occurredAt;
     if (event.availableEngines) next.availableEngines = event.availableEngines;
     if (event.engineCapabilities) next.engineCapabilities = event.engineCapabilities;
@@ -2239,6 +2253,10 @@ export function reduceEvent(
     if (event.detail) next.quotaDetail = event.detail;
     else delete next.quotaDetail;
     next.quotaLoading = false;
+    return next;
+  }
+  if (event.type === "host.file.revealed") {
+    next.revealResult = event;
     return next;
   }
   if (event.type === "host.directory.selected") {
@@ -2632,6 +2650,7 @@ const featuredEngines: Array<{ engine: CliEngine; vendor: string; product: strin
   { engine: "grok", vendor: "xAI", product: "Grok Build" },
   { engine: "cursor", vendor: "Cursor", product: "Cursor Agent" },
   { engine: "antigravity", vendor: "Google", product: "Antigravity" },
+  { engine: "gemini", vendor: "Google", product: "Gemini CLI" },
   { engine: "pi", vendor: "Pi", product: "Coding Agent" }
 ];
 
@@ -2639,7 +2658,7 @@ function FeaturedEngines() {
   return <section className="featured-engines" aria-label="支持的 AI 编程引擎">
     <div className="featured-engines-head">
       <span>主流模型厂商</span>
-      <strong>六款均已支持 · 一台主机自由选择</strong>
+      <strong>七款均已支持 · 一台主机自由选择</strong>
     </div>
     <div className="featured-engine-grid" role="list">
       {featuredEngines.map((item) => <article className={`featured-engine featured-engine-${item.engine}`} role="listitem" key={item.engine}>
@@ -2683,7 +2702,7 @@ function AuthScreen({ health, onAuthenticated }: { health: Health; onAuthenticat
     <section className="auth-story">
       <p className="eyebrow">随码 · 随时续码</p>
       <h1><span>随时随地，</span><span>灵感不断。</span></h1>
-      <p>随时从手机发起或继续电脑上的 AI 编程任务。Codex、Claude Code、Grok Build、Cursor Agent、Google Antigravity 与 Pi 在你的 Windows 或 macOS 主机上运行；云端仅转发加密消息，源码、凭据与工作区始终留在本机。</p>
+      <p>随时从手机发起或继续电脑上的 AI 编程任务。Codex、Claude Code、Grok Build、Cursor Agent、Google Antigravity、Gemini CLI 与 Pi 在你的 Windows 或 macOS 主机上运行；云端仅转发加密消息，源码、凭据与工作区始终留在本机。</p>
       <FeaturedEngines />
       <div className="signal-line"><span />端到端加密 · 本机执行</div>
       <ClientDownloads downloads={health.clientDownloads} />
@@ -2713,6 +2732,7 @@ function AuthScreen({ health, onAuthenticated }: { health: Health; onAuthenticat
 }
 
 export function App() {
+  const mobileConversation = useIsMobileConversation();
   const [health, setHealth] = useState<Health | null>(null);
   const [user, setUser] = useState<User | null>(null);
   const [hosts, setHosts] = useState<Host[]>([]);
@@ -3895,7 +3915,7 @@ export function App() {
           <div className="connection-note"><span className={`status-dot ${activeRuntime.online ? "online" : ""}`} />{activeRuntime.online === true ? t("hostOnline") : activeRuntime.online === false ? t("hostOffline") : t("hostChecking")}</div>
           {activeHost && keyAuthorizationStatus[activeHost.id] && <div className="key-authorization-note"><div><strong>{keyAuthorizationStatus[activeHost.id] === "authorizing" ? "正在授权此浏览器" : "此浏览器尚未取得主机密钥"}</strong><span>{activeRuntime.online === true ? "电脑端会自动完成端到端密钥授权。" : "请先让电脑端客户端上线，再重新授权。"}</span></div><button disabled={keyAuthorizationStatus[activeHost.id] === "authorizing" || activeRuntime.online !== true} onClick={() => authorizeExistingHost(activeHost.id).catch((authorizationError) => setError(authorizationError.message))}>{keyAuthorizationStatus[activeHost.id] === "authorizing" ? "授权中…" : "授权此浏览器"}</button></div>}
           <div className="engine-filter" role="toolbar" aria-label="按编码引擎筛选任务">
-            {(["codex", "claude", "grok", "cursor", "antigravity", "pi"] as CliEngine[]).map((engine) => {
+            {(["codex", "claude", "grok", "cursor", "antigravity", "pi", "gemini"] as CliEngine[]).map((engine) => {
               const count = tasks.filter((task) => normalizeCliEngine(task.cliEngine) === engine).length;
               const active = engineFilter === engine;
               return (
@@ -3968,7 +3988,14 @@ export function App() {
       </section>
 
       <section className="conversation-column">
-        {activeTask ? <TaskConversation key={activeTask.threadId} task={activeTask} online={activeRuntime.online} visible={mobilePane === "conversation"} permissionMode={permissionMode} replyDetail={replyDetail} engineCapabilities={activeRuntime.engineCapabilities ?? []} engineQuotas={QUOTA_QUERY_ENABLED ? (activeRuntime.engineQuotas ?? []) : []} {...(QUOTA_QUERY_ENABLED && activeRuntime.quotaDetail ? { quotaDetail: activeRuntime.quotaDetail } : {})} quotaLoading={QUOTA_QUERY_ENABLED && Boolean(activeRuntime.quotaLoading)} onPermissionModeChange={(mode) => { const next = normalizePermissionMode(mode); setPermissionMode(next); localStorage.setItem("permission-mode", next); }} onReplyDetailChange={(detail) => { const next = normalizeReplyDetail(detail); setReplyDetail(next); localStorage.setItem(REPLY_DETAIL_STORAGE_KEY, next); }} onBack={() => { setMobilePane("tasks"); scrollWindowTop(); }} onCommand={(command) => sendCommand(activeHost!.id, command).catch((sendError) => setError(sendError.message))} onQuotaRefresh={QUOTA_QUERY_ENABLED ? () => {
+        {activeTask && activeHost ? <RevealProvider key={activeHost.id + activeTask.threadId}
+          hostId={activeHost.id} hostName={activeHost.name} result={activeRuntime.revealResult}
+          enabled={!mobileConversation && !!activeRuntime.online && !!activeRuntime.fileReveal}
+          send={async path => {
+            const commandId = randomUuid();
+            await sendCommand(activeHost.id, {type:"host.file.reveal", threadId:activeTask.threadId, commandId, path});
+            return commandId;
+          }}><TaskConversation key={activeTask.threadId} task={activeTask} online={activeRuntime.online} visible={mobilePane === "conversation"} permissionMode={permissionMode} replyDetail={replyDetail} engineCapabilities={activeRuntime.engineCapabilities ?? []} engineQuotas={QUOTA_QUERY_ENABLED ? (activeRuntime.engineQuotas ?? []) : []} {...(QUOTA_QUERY_ENABLED && activeRuntime.quotaDetail ? { quotaDetail: activeRuntime.quotaDetail } : {})} quotaLoading={QUOTA_QUERY_ENABLED && Boolean(activeRuntime.quotaLoading)} onPermissionModeChange={(mode) => { const next = normalizePermissionMode(mode); setPermissionMode(next); localStorage.setItem("permission-mode", next); }} onReplyDetailChange={(detail) => { const next = normalizeReplyDetail(detail); setReplyDetail(next); localStorage.setItem(REPLY_DETAIL_STORAGE_KEY, next); }} onBack={() => { setMobilePane("tasks"); scrollWindowTop(); }} onCommand={(command) => sendCommand(activeHost!.id, command).catch((sendError) => setError(sendError.message))} onQuotaRefresh={QUOTA_QUERY_ENABLED ? () => {
           setRuntime((current) => {
             const hostId = activeHost!.id;
             const prev = current[hostId] ?? emptyRuntime(true);
@@ -3986,7 +4013,7 @@ export function App() {
               return { ...current, [hostId]: { ...prev, quotaLoading: false } };
             });
           });
-        } : () => undefined} /> : <div className="conversation-empty"><div className="orbit" /><h2>{t("pickTask")}</h2><p>{t("pickTaskHint")}</p></div>}
+        } : () => undefined} /></RevealProvider> : <div className="conversation-empty"><div className="orbit" /><h2>{t("pickTask")}</h2><p>{t("pickTaskHint")}</p></div>}
       </section>
     </main>
 
@@ -5927,7 +5954,7 @@ function NewTaskDialog({ host, online, availableEngines, engineCapabilities, onC
     <div className="engine-picker">
       <span className="engine-picker-label">编码引擎</span>
       <div className="engine-picker-grid" role="radiogroup" aria-label="编码引擎">
-        {(["codex", "claude", "grok", "cursor", "antigravity", "pi"] as CliEngine[]).map((item) => {
+        {(["codex", "claude", "grok", "cursor", "antigravity", "pi", "gemini"] as CliEngine[]).map((item) => {
           const info = availableEngines.find((entry) => entry.engine === item);
           const isReady = Boolean(info?.ready);
           const selected = engine === item;
@@ -5992,12 +6019,12 @@ function NewTaskDialog({ host, online, availableEngines, engineCapabilities, onC
         <small style={{ color: "#6f756e" }}>启用模型的扩展思考变体（如 Claude Thinking）</small>
       </label>
     )}
-    <label>{engineId === "cursor" || engineId === "antigravity" || engineId === "pi" ? "Effort（--effort）" : "推理强度"}
+    {engineId !== "gemini" && <label>{engineId === "cursor" || engineId === "antigravity" || engineId === "pi" ? "Effort（--effort）" : "推理强度"}
       <select value={reasoningEffort} onChange={(event) => setReasoningEffort(event.target.value as ReasoningEffort)} disabled={!engine || !effortOptions.length}>
         {!effortOptions.length && <option value="">{usesPerModelEffort(engineId) ? "当前模型无 --effort" : "—"}</option>}
         {effortOptions.map((option) => <option key={option} value={option}>{option}</option>)}
       </select>
-    </label>
+    </label>}
     <label>权限模式
       <select value={taskPermission} onChange={(event) => setTaskPermission(normalizePermissionMode(event.target.value))} disabled={!engine}>
         {permissionOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
