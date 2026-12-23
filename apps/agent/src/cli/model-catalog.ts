@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { CliEngine, EngineModelOption, ReasoningEffort } from "@anytimevibe/protocol";
+import { discoverGeminiCapability } from "./gemini-model-catalog";
 
 export type { EngineModelOption };
 
@@ -1673,21 +1674,7 @@ export async function discoverEngineCapabilities(options: { engine?: CliEngine; 
     grok: discoverGrokCapability,
     cursor: discoverCursorCapability,
     antigravity: discoverAntigravityCapability,
-    gemini: async () => {
-      let configured = process.env.GEMINI_MODEL?.trim();
-      if (!configured) {
-        try {
-          const settings = JSON.parse(await readText(path.join(os.homedir(), ".gemini", "settings.json")) || "{}");
-          if (typeof settings.model?.name === "string") configured = settings.model.name.trim();
-        } catch { /* CLI defaults */ }
-      }
-      const ids = new Set([configured || "auto", "auto", "pro", "flash", "flash-lite"]);
-      return {
-        engine: "gemini", currentModel: configured || "auto", reasoningEfforts: [],
-        models: Array.from(ids, id => ({ id, label: id })),
-        modelCatalogSource: configured ? "config" : "fallback", modelCatalogCheckedAt: new Date().toISOString()
-      };
-    },
+    gemini: discoverGeminiCapability,
     pi: discoverPiCapability
   };
   const engines: CliEngine[] = options.engine

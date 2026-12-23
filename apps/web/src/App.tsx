@@ -300,6 +300,13 @@ function modelOptionsFromHost(
   return models;
 }
 
+function GeminiModelCatalogNotice({ capability }: { capability: EngineCapability | undefined }) {
+  const { t } = useI18n();
+  if (capability?.engine !== "gemini" || capability.modelCatalogSource === "cli") return null;
+  return <p className="model-catalog-notice" role="status">{t(capability.modelCatalogSource === "config"
+    ? "geminiModelCatalogConfiguredOnly" : "geminiModelCatalogUnavailable")}</p>;
+}
+
 function usesPerModelEffort(engine: CliEngine): boolean {
   // Cursor / Antigravity / Grok / Codex expose per-model effort lists.
   // Claude keeps a shared engine-level effort dropdown.
@@ -1813,6 +1820,7 @@ const ConversationComposer = memo(function ConversationComposer({
   model,
   modelOptions,
   modelMeta,
+  modelCapability,
   taskEngine,
   reasoningEffort,
   effortOptions,
@@ -1850,6 +1858,7 @@ const ConversationComposer = memo(function ConversationComposer({
   model: string;
   modelOptions: Array<{ id: string; label: string }>;
   modelMeta: ReturnType<typeof modelOptionMeta>;
+  modelCapability: EngineCapability | undefined;
   taskEngine: CliEngine;
   reasoningEffort: ReasoningEffort | "";
   effortOptions: ReasoningEffort[];
@@ -2079,6 +2088,7 @@ const ConversationComposer = memo(function ConversationComposer({
           >{sendLabel}</button>
         </div>
       </div>
+      <GeminiModelCatalogNotice capability={modelCapability} />
       <MobileBottomSheet
         open={isMobile && settingsOpen}
         title={t("composerSettings")}
@@ -5383,6 +5393,7 @@ function TaskConversation({
       model={model}
       modelOptions={modelOptions}
       modelMeta={modelMeta}
+      modelCapability={cap}
       taskEngine={taskEngine}
       reasoningEffort={reasoningEffort}
       effortOptions={effortOptions}
@@ -5694,8 +5705,9 @@ export function EngineManagementDialog({
             <div className="engine-management-meta">
               <div><span>CLI</span><code>{info?.version || t("engineVersionUnknown")}</code></div>
               {info?.latestVersion && <div><span>{t("engineLatest")}</span><code className={info.updateAvailable ? "outdated" : ""}>{info.latestVersion}{info.updateAvailable ? ` · ${t("engineUpdateAvailable")}` : ""}</code></div>}
-              <div><span>{t("engineModelCount")}</span><code>{capability?.models.length ?? "—"}</code></div>
-              <div><span>{t("engineCatalogSource")}</span><code>{sourceLabel(capability?.modelCatalogSource)}</code></div>
+              <div><span>{t("engineModelCount")}</span><code>{engine === "gemini" && capability?.modelCatalogSource !== "cli" && !capability?.models.length ? "—" : capability?.models.length ?? "—"}</code></div>
+              <div><span>{t("engineCatalogSource")}</span><code>{engine === "gemini" && capability?.modelCatalogSource === "fallback" ? t("engineCatalogUnavailable") : sourceLabel(capability?.modelCatalogSource)}</code></div>
+              <GeminiModelCatalogNotice capability={capability} />
             </div>
             <div className="engine-management-actions">
               {engineOperation && <span className={`engine-row-phase ${engineOperation.phase}`}>{phaseLabel(engineOperation.phase)}</span>}
@@ -5990,6 +6002,7 @@ function NewTaskDialog({ host, online, availableEngines, engineCapabilities, onC
         {modelOptions.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
       </select>
     </label>
+    <GeminiModelCatalogNotice capability={cap} />
     {(engineId === "cursor" || engineId === "codex") && modelMeta?.supportsFast && (
       <label className="composer-fast-toggle" style={{ display: "flex", alignItems: "center", gap: 8 }}>
         <span>Fast 模式</span>
