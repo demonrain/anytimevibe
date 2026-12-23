@@ -8,7 +8,7 @@ import { EngineMaintenance } from "./engine-maintenance";
 
 const source = createSourceFile("main.ts", readFileSync(path.resolve("apps/agent/src/main.ts"), "utf8"), ScriptTarget.Latest, true);
 function entryPoints(names: string[]) {
-  const declarations = source.statements.filter((node) => isFunctionDeclaration(node) && names.includes(node.name?.text || ""));
+  const declarations = source.statements.filter((node) => isFunctionDeclaration(node) && [...names, "engineManagementSnapshot"].includes(node.name?.text || ""));
   return new Script(`${transpileModule(declarations.map((node) => node.getText(source)).join("\n"), {
     compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.CommonJS }
   }).outputText}\n({ ${names.filter((name) => declarations.some((node) => isFunctionDeclaration(node) && node.name?.text === name)).join(", ")} });`);

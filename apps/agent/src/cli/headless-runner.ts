@@ -1,4 +1,5 @@
-import { geminiSessionArgs, parseGeminiLine } from "./gemini";
+import { geminiSessionArgs, geminiStartupIssue, geminiStartupMessage, parseGeminiLine, type GeminiStartupIssue } from "./gemini";
+import { geminiTaskEnvironment } from "./gemini-environment";
 import { spawn, type ChildProcess } from "node:child_process";
 import { promises as fs, existsSync as fsExistsSync } from "node:fs";
 import os from "node:os";
@@ -1606,6 +1607,9 @@ export async function runHeadlessTurn(
   // - Grok: prefer config.toml api_key — strip stale process.env API keys that would override
   // - Cursor / Antigravity: fresh spawn reads ~/.cursor / ~/.gemini/antigravity-cli themselves
   env = await applyHeadlessDiskCredentials(engine, env);
+  // Gemini must see the task-authorized trust signal before loading native
+  // settings/.env. Never copy keys or force API-key/OAuth authentication here.
+  if (engine === "gemini") env = await geminiTaskEnvironment(env, options.cwd);
 
   // Third-party Responses gateways often omit fields Grok CLI requires.
   let grokCompat: Awaited<ReturnType<typeof prepareGrokResponsesCompat>> = null;
@@ -1664,6 +1668,9 @@ export async function runHeadlessTurn(
         : "\n… 已注入本机代理环境\n";
     emitDelta(safeOnEvent, options, "stage:proxy", "stage", proxyNote);
   }
+  if (engine === "gemini" && env.GEMINI_CLI_TRUST_WORKSPACE === "true") {
+    emitDelta(safeOnEvent, options, "stage:gemini-trust", "stage", "\n… 已按任务授权启用 Gemini 当前进程目录信任（不修改全局配置）\n");
+  }
   console.log(`[headless] spawn ${executable} ${finalArgs.map((a) => (a.includes(" ") ? JSON.stringify(a) : a)).join(" ")}`);
 
   // Use pipe+end for stdin (not "ignore") — some CLIs hang when stdin is a null device.
@@ -1682,6 +1689,7 @@ export async function runHeadlessTurn(
   }
   const runMeta: ActiveRun = { child, turnId: options.turnId, interrupted: false };
   activeByThread.set(options.threadId, runMeta);
+  let geminiIssue: GeminiStartupIssue | undefined;
 
   const state: ParseState = {
     // Do not seed Antigravity with an unverified resume id — ERROR echoes it back.
@@ -1910,6 +1918,9 @@ export async function runHeadlessTurn(
       createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", (line) => {
         state.lastProgressAt = Date.now();
         if (!line.trim()) return;
+        if (engine === "gemini" && geminiIssue !== "untrusted") {
+          geminiIssue = geminiStartupIssue(stripAnsi(line)) ?? geminiIssue;
+        }
         if (engine === "antigravity") {
           noteAgyStderrCause(state, line);
           if (isAgyNoiseLog(line)) return;
@@ -1976,7 +1987,8 @@ export async function runHeadlessTurn(
         return;
       }
       if (engine === "gemini" && !state.failed && (!state.gotResult || code !== 0)) {
-        emitHeadlessErrorOnce(state, safeOnEvent, options, "Gemini CLI 未正常结束（退出码 " + code + "），请检查登录与权限或查看详细输出。");
+        emitHeadlessErrorOnce(state, safeOnEvent, options, geminiIssue ? geminiStartupMessage(geminiIssue)
+          : "Gemini CLI 未正常结束（退出码 " + code + "），请检查登录与权限或查看详细输出。");
       }
       // Explicit parse/runtime failure always wins.
       if (state.failed) {

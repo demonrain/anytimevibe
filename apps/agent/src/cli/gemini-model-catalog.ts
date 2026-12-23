@@ -70,7 +70,11 @@ export async function queryGeminiModelCatalog(
 ): Promise<NativeCatalog> {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "anytimevibe-gemini-models-"));
   let child: ReturnType<typeof spawn> | undefined;
-  const env = { ...options.env, NO_BROWSER: "1" };
+  const env: NodeJS.ProcessEnv = { ...options.env, NO_BROWSER: "1" };
+  // This directory was created exclusively by us; trust it for this child so
+  // its disabling settings and the CLI's own authentication .env both load.
+  // Do not override a caller's explicit trust setting.
+  if (env.GEMINI_CLI_TRUST_WORKSPACE === undefined) env.GEMINI_CLI_TRUST_WORKSPACE = "true";
   try {
     await fs.mkdir(path.join(cwd, ".gemini"));
     // Keep the real user/auth/model settings, but do not run their hooks/MCP servers

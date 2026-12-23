@@ -75,7 +75,7 @@ import { enrichEnginesWithLatestVersions, clearEngineLatestCache } from "./cli/e
 import { isUpdateAvailable, normalizeVersionLabel } from "./cli/version-compare";
 import { EngineMaintenance, sanitizeEngineMaintenanceDetail } from "./cli/engine-maintenance";
 import { buildEngineUpgradeSteps, resolveNpmEnginePrefix, resolvePiManagedInstallRoot } from "./cli/engine-upgrade";
-import { buildEngineUninstallSteps } from "./cli/engine-uninstall";
+import { resolveEngineUninstallPlan, trashNativeEngineLaunchers } from "./cli/engine-uninstall";
 import { DailyUpdateCheck } from "./cli/daily-update-check";
 import { buildEngineInstallSteps } from "./cli/engine-install";
 import { nodeRuntimeArchiveName, nodeRuntimeAsset, parseNodeRuntimeChecksum } from "./cli/node-runtime-install";
@@ -243,7 +243,7 @@ let publicState: PublicState = {
   cliEngine: "codex",
   availableEngines: [],
   engineCapabilities: [],
-  engineManagement: { supported: true, busyEngines: [] },
+  engineManagement: { supported: true, uninstallSupported: true, busyEngines: [] },
   workspaces: [],
   environment: initialEnvironment,
   environmentReady: false,
@@ -1817,6 +1817,7 @@ function rendererHtml(): string {
   .check.err:before{background:#a63b28}
   .check b{font-weight:800;flex:0 0 auto}
   .check span{flex:1 1 auto;margin-left:6px;color:#687068;font:10px "Cascadia Code",monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;text-align:right}
+  .check-source{display:block;margin-top:3px;color:#747a70;font:10px/1.45 system-ui,sans-serif;white-space:normal;overflow-wrap:anywhere}
   .check button{flex:0 0 auto;margin-left:8px;padding:5px 8px;font-size:10px}
   .check-actions{display:flex;align-items:center;gap:4px;flex:0 0 auto}
   .check .check-actions button{margin-left:0}
@@ -2095,6 +2096,13 @@ function rendererHtml(): string {
   function engineLabel(engine){
     return {codex:'Codex CLI',claude:'Claude Code',grok:'Grok Build',cursor:'Cursor Agent',antigravity:'Antigravity',gemini:'Gemini CLI',pi:'Pi'}[engine]||engine||'';
   }
+  function installationDescription(info){
+    var capability=info&&info.uninstall;
+    var source=capability&&capability.source;
+    var label=source==='npm'?'npm':source==='homebrew'?'Homebrew':source==='native'?(locale==='en'?'Native launcher':'原生启动入口'):source==='pi-managed'?'Pi managed':(locale==='en'?'Unverified':'未验证');
+    var reason=capability&&capability.reason||(!capability?(locale==='en'?'Check the engine to verify uninstall support':'请检查引擎以确认卸载能力'):'');
+    return (locale==='en'?'Installation: ':'安装来源：')+label+(reason?' · '+reason:'');
+  }
   function maintenanceIsRunning(state){
     var operation=state.engineManagement&&state.engineManagement.operation;
     return !!(operation&&operation.phase!=='completed'&&operation.phase!=='failed');
@@ -2181,8 +2189,9 @@ function rendererHtml(): string {
           if(item.ready&&api&&api.uninstallEnvironment){
             action+='<button data-uninstall="'+escapeHtml(item.engine)+'" class="danger">'+escapeHtml(t('uninstallCli'))+'</button>';
           }
+          var sourceNote=item.ready?'<small class="check-source">'+escapeHtml(installationDescription(item))+'</small>':'';
           var tone=item.ready?(item.updateAvailable?'warn':'ok'):'';
-          return '<div class="check '+tone+'"><b>'+escapeHtml(label)+'</b><span title="'+escapeHtml(versionText)+'">'+escapeHtml(versionText)+'</span><div class="check-actions">'+action+'</div></div>';
+          return '<div class="check '+tone+'"><b>'+escapeHtml(label)+'</b><span title="'+escapeHtml(versionText)+'">'+escapeHtml(versionText)+sourceNote+'</span><div class="check-actions">'+action+'</div></div>';
         }).join('');
         var codexVersionText=env.codexVersion||(env.codexInstalled?(locale==='en'?'Incompatible':'版本不兼容'):(locale==='en'?'Not installed':'未安装'));
         if(env.codexCompatible&&codexInfo&&codexInfo.latestVersion){
@@ -2190,12 +2199,16 @@ function rendererHtml(): string {
             ? (codexVersionText+' → '+codexInfo.latestVersion)
             : (codexVersionText+(locale==='en'?' (latest)':'（已是最新）'));
         }
-        environment.innerHTML='<div class="check '+(env.nodeInstalled?'ok':'')+'"><b>Node.js</b><span>'+escapeHtml(env.nodeVersion||(locale==='en'?'Not installed':'未安装'))+'</span>'+nodeAction+'</div><div class="check '+(env.codexCompatible?(codexNeedsUpdate?'warn':'ok'):'')+'"><b>Codex CLI</b><span title="'+escapeHtml(codexVersionText)+'">'+escapeHtml(codexVersionText)+'</span><div class="check-actions">'+codexAction+'</div></div>'+engineExtra;
+        var codexSourceNote=env.codexInstalled?'<small class="check-source">'+escapeHtml(installationDescription(codexInfo))+'</small>':'';
+        environment.innerHTML='<div class="check '+(env.nodeInstalled?'ok':'')+'"><b>Node.js</b><span>'+escapeHtml(env.nodeVersion||(locale==='en'?'Not installed':'未安装'))+'</span>'+nodeAction+'</div><div class="check '+(env.codexCompatible?(codexNeedsUpdate?'warn':'ok'):'')+'"><b>Codex CLI</b><span title="'+escapeHtml(codexVersionText)+'">'+escapeHtml(codexVersionText)+codexSourceNote+'</span><div class="check-actions">'+codexAction+'</div></div>'+engineExtra;
         ['install','update','uninstall'].forEach(function(action){
           environment.querySelectorAll('button[data-'+action+']').forEach(function(button){
             var target=button.getAttribute('data-'+action);
-            button.disabled=maintenanceBusy||busyEngines.indexOf(target)>=0;
-            if(button.disabled) button.title=locale==='en'?'Wait for tasks and maintenance to finish':'请等待任务及维护操作结束';
+            var engineInfo=engines.find(function(item){return item.engine===target;});
+            var uninstallUnsupported=action==='uninstall'&&!(engineInfo&&engineInfo.uninstall&&engineInfo.uninstall.supported===true);
+            button.disabled=maintenanceBusy||busyEngines.indexOf(target)>=0||uninstallUnsupported;
+            if(uninstallUnsupported) button.title=engineInfo&&engineInfo.uninstall&&engineInfo.uninstall.reason||(locale==='en'?'Check the engine to verify uninstall support':'请检查引擎以确认卸载能力');
+            else if(button.disabled) button.title=locale==='en'?'Wait for tasks and maintenance to finish':'请等待任务及维护操作结束';
             button.addEventListener('click',function(){return runEnvironmentAction(action,target);});
           });
         });
@@ -6248,10 +6261,7 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
   // host.refresh: status + re-import local Claude/Grok/Cursor sessions for web list.
   if (command.type === "host.refresh") {
     if (command.statusOnly || clientUpdateController?.applying) {
-      updateState({ engineManagement: {
-        supported: true, busyEngines: engineMaintenanceInstance?.busyEngines() ?? busyCodingEngines(),
-        ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
-      } });
+      updateState({ engineManagement: engineManagementSnapshot() });
       await publishHostStatus({ refresh: false });
       return;
     }
@@ -6808,11 +6818,7 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
         cliEngine: taskStore.getDefaultEngine(),
         availableEngines: publicState.availableEngines,
         engineCapabilities: publicState.engineCapabilities,
-        engineManagement: {
-          supported: true,
-          busyEngines: engineMaintenanceInstance?.busyEngines() ?? [],
-          ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
-        },
+        engineManagement: engineManagementSnapshot(),
         agentVersion: agentAppVersion(),
         ...(clientUpdateController ? { clientUpdate: clientUpdateController.state } : {}),
         ...(lastEngineQuotas.length ? { engineQuotas: lastEngineQuotas } : {})
@@ -7667,6 +7673,7 @@ async function refreshAvailableEngines(options: {
   const [detectedEngines, refreshedCapabilities] = await Promise.all([
     detectAvailableEngines({
       codexReady,
+      codexBinary: codexCommand,
       codexVersion: codexVersion || publicState.environment.codexVersion || "unknown"
     }),
     options.forceModels === false
@@ -7701,11 +7708,7 @@ async function refreshAvailableEngines(options: {
   updateState({
     availableEngines,
     engineCapabilities,
-    engineManagement: {
-      supported: true,
-      busyEngines: engineMaintenanceInstance?.busyEngines() ?? [],
-      ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
-    },
+    engineManagement: engineManagementSnapshot(),
     cliEngine: taskStore.getDefaultEngine()
   });
 }
@@ -7742,15 +7745,21 @@ async function refreshEngineQuotas(filter?: CliEngine): Promise<EngineQuota[]> {
 
 let engineBusyStatusTimer: NodeJS.Timeout | null = null;
 
+/** Every status path must retain capability flags, including lightweight task sync. */
+function engineManagementSnapshot(): import("@anytimevibe/protocol").EngineManagement {
+  return {
+    supported: true, uninstallSupported: true,
+    busyEngines: engineMaintenanceInstance?.busyEngines() ?? busyCodingEngines(),
+    ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
+  };
+}
+
 /** Coalesce nested run-reservation releases and sample only after their finally blocks. */
 function scheduleEngineBusyStatus(): void {
   if (engineBusyStatusTimer) return;
   engineBusyStatusTimer = setTimeout(() => {
     engineBusyStatusTimer = null;
-    updateState({ engineManagement: {
-      supported: true, busyEngines: engineMaintenanceInstance?.busyEngines() ?? busyCodingEngines(),
-      ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
-    } });
+    updateState({ engineManagement: engineManagementSnapshot() });
     void publishHostStatus({ refresh: false }).catch(handleError);
   }, 100);
   engineBusyStatusTimer.unref?.();
@@ -7773,12 +7782,7 @@ async function publishHostStatus(options: { refresh?: boolean } = {}): Promise<v
     cliEngine: taskStore.getDefaultEngine(),
     availableEngines: publicState.availableEngines,
     engineCapabilities: publicState.engineCapabilities,
-    engineManagement: {
-      supported: true,
-      uninstallSupported: true,
-      busyEngines: engineMaintenanceInstance?.busyEngines() ?? [],
-      ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
-    },
+    engineManagement: engineManagementSnapshot(),
     agentVersion: agentAppVersion(),
     ...(clientUpdateController ? { clientUpdate: clientUpdateController.state } : {}),
     ...(lastEngineQuotas.length ? { engineQuotas: lastEngineQuotas } : {})
@@ -8202,22 +8206,32 @@ function getEngineMaintenance(): EngineMaintenance {
       await executeEngineInstall(engine, onOutput);
     },
     uninstall: async (engine, onOutput) => {
-      const target = await resolveEngineUpgradeTarget(engine, undefined);
-      // Resolve and validate ownership before stopping any idle native process.
-      const steps = buildEngineUninstallSteps(target);
+      await applyLoginPathToProcess();
+      clearEngineBinaryCache();
+      const binary = engine === "codex" ? await resolveCodexBinaryForRelay() : await resolveEngineBinary(engine);
+      if (!binary) throw new Error(`未找到 ${engine} CLI，请重新检查引擎。`);
+      const plan = await resolveEngineUninstallPlan({ engine, binary, platform: process.platform, home: os.homedir(),
+        localAppData: process.env.LOCALAPPDATA, npmCommand: (await npmExecutable([binary])) || undefined,
+        brewCommand: process.platform === "darwin" ? (await resolveCommandPath("brew")) || undefined : undefined });
+      // Rebuild and validate the actual installation before stopping any idle process.
+      if (!plan.capability.supported) throw new Error(plan.capability.reason || "当前安装无法安全卸载，请在电脑端手动处理。");
       if (engine === "codex") {
         pendingCodexAppServerReload = null;
         await stopCodexAppServer({ intentional: true });
       }
       const proxy = await collectLocalProxyEnv();
       const env = mergeProxyIntoEnv({ ...process.env }, proxy);
-      for (const step of steps) {
+      for (const step of plan.steps ?? []) {
         const redactor = createEngineUpdateOutputRedactor(onOutput);
         try {
           await execFileWithTreeKill(step.command, step.args, {
             timeoutMs: 5 * 60_000, env, cwd: os.homedir(), maxBuffer: 256_000, onOutput: redactor.write
           });
         } finally { redactor.flush(); }
+      }
+      if (plan.nativeFiles) {
+        onOutput(plan.capability.reason || "正在将 CLI 启动文件移入系统回收站…");
+        await trashNativeEngineLaunchers(plan.nativeFiles, (file) => shell.trashItem(file));
       }
       clearEngineBinaryCache();
       clearCodexDebugModelsCache();
@@ -8243,11 +8257,7 @@ function getEngineMaintenance(): EngineMaintenance {
     },
     notify: async (_operation: EngineOperation) => {
       updateState({
-        engineManagement: {
-          supported: true,
-          busyEngines: engineMaintenanceInstance?.busyEngines() ?? [],
-          ...(engineMaintenanceInstance?.operation ? { operation: engineMaintenanceInstance.operation } : {})
-        }
+        engineManagement: engineManagementSnapshot()
       });
       await publishHostStatus({ refresh: false });
     }
@@ -10042,8 +10052,8 @@ async function uninstallEnvironment(target: CliEngine, locale: string = "zh-CN")
       title: english ? "Uninstall coding engine" : "卸载编码引擎",
       message: english ? `Uninstall ${labels[target]}?` : `确认卸载 ${labels[target]}？`,
       detail: english
-        ? "Only a verified CLI installation will be removed. Configuration, credentials, history and project files will be kept. Running, queued or approval-pending tasks prevent removal. Unsupported installation sources require manual removal."
-        : "仅卸载已验证归属的 CLI，保留配置、登录凭据、历史记录和项目文件。有运行、排队或待审批任务时不能卸载；不支持的安装来源会提示手动处理。",
+        ? "Only a verified CLI installation will be removed. Native launch files go to the recycle bin; version caches remain. Configuration, credentials, history and project files will be kept. Running, queued or approval-pending tasks prevent removal. Unsupported sources require manual removal."
+        : "仅卸载已验证归属的 CLI。原生启动文件移入系统回收站，保留版本缓存。保留配置、登录凭据、历史记录和项目文件。有运行、排队或待审批任务时不能卸载；不支持的安装来源需手动处理。",
       buttons: english ? ["Cancel", "Uninstall CLI"] : ["取消", "卸载 CLI"],
       defaultId: 0, cancelId: 0, noLink: true
     };

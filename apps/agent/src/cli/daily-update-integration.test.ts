@@ -8,7 +8,8 @@ const source = createSourceFile("main.ts", readFileSync(path.resolve("apps/agent
 function productionFunction(name: string, context: object) {
   const declaration = source.statements.find((node) => isFunctionDeclaration(node) && node.name?.text === name);
   if (!declaration) throw new Error(`Missing function ${name}`);
-  return new Script(`${transpileModule(declaration.getText(source), { compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.CommonJS } }).outputText}\n${name};`).runInNewContext(context);
+  const helpers = source.statements.filter((node) => isFunctionDeclaration(node) && node.name?.text === "engineManagementSnapshot");
+  return new Script(`${transpileModule([...helpers, declaration].map((node) => node.getText(source)).join("\n"), { compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.CommonJS } }).outputText}\n${name};`).runInNewContext(context);
 }
 
 function updaterFixture() {
@@ -34,7 +35,7 @@ describe("automatic checks integration", () => {
   it("restores CLI version badges after restart without repeating a successful daily check", async () => {
     const state = { availableEngines: [], engineCapabilities: [], environment: {} };
     const refresh = productionFunction("refreshAvailableEngines", {
-      publicState: state, codex: null, codexVersion: "unknown", engineMaintenanceInstance: null,
+      publicState: state, codex: null, codexCommand: "codex", codexVersion: "unknown", engineMaintenanceInstance: null, busyCodingEngines: () => [],
       config: { dailyUpdateVersions: { engines: { pi: "1.1.0" } } },
       detectAvailableEngines: async () => [{ engine: "pi", ready: true, version: "1.0.0" }],
       normalizeVersionLabel: (version: string) => version, isUpdateAvailable: () => true,

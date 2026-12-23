@@ -3,6 +3,7 @@ import path from "node:path";
 import { Script } from "node:vm";
 import { createSourceFile, isFunctionDeclaration, ModuleKind, ScriptTarget, transpileModule } from "typescript";
 import { describe, expect, it } from "vitest";
+import type { CliEngineInfo } from "@anytimevibe/protocol";
 
 const source = createSourceFile("main.ts", readFileSync(path.resolve("apps/agent/src/main.ts"), "utf8"), ScriptTarget.Latest, true);
 const renderer = source.statements.filter(isFunctionDeclaration).find((node) => node.name?.text === "rendererHtml")!;
@@ -34,7 +35,7 @@ class Element {
 async function fixture(locale = "zh-CN") {
   const state = { environmentReady: true, status: "online",
     environment: { nodeInstalled: true, codexInstalled: true, codexCompatible: true, codexVersion: "1.0.0" },
-    availableEngines: [{ engine: "codex", ready: true }, { engine: "pi", ready: true, version: "1.0.0" }, { engine: "claude", ready: false }],
+    availableEngines: [{ engine: "codex", ready: true, uninstall: { supported: true, source: "npm" } }, { engine: "pi", ready: true, version: "1.0.0", uninstall: { supported: true, source: "npm" } }, { engine: "claude", ready: false }] as CliEngineInfo[],
     engineManagement: { supported: true, busyEngines: [] as string[], operation: undefined as object | undefined }
   };
   const html = htmlScript.runInNewContext({
@@ -65,9 +66,20 @@ async function fixture(locale = "zh-CN") {
 }
 
 describe("desktop environment uninstall controls", () => {
+  it("disables unverified installations and displays the reason before invoking IPC", async () => {
+    const f = await fixture(); f.state.availableEngines.find((item) => item.engine === "pi")!.uninstall = { supported: false, source: "pi-managed", reason: "此来源需手动卸载" }; f.update();
+    const button = f.environment.querySelectorAll("button[data-uninstall]").find((item) => item.getAttribute("data-uninstall") === "pi")!;
+    expect(button.disabled).toBe(true); expect(f.environment.innerHTML).toContain("此来源需手动卸载");
+    button.click(); expect(f.calls).toEqual([]);
+  });
+  it("does not enable removal when per-engine capability is missing", async () => {
+    const f = await fixture(); delete f.state.availableEngines[0]!.uninstall; f.update();
+    expect(f.environment.querySelectorAll("button[data-uninstall]")[0]!.disabled).toBe(true);
+  });
   it("offers uninstall only for installed engines, never Node.js", async () => {
     const f = await fixture();
     expect(f.environment.querySelectorAll("button[data-uninstall]").map((button) => button.getAttribute("data-uninstall"))).toEqual(["codex", "pi"]);
+    expect(f.environment.innerHTML).toContain("安装来源：npm");
   });
 
   it("passes the selected engine and language through the preload bridge", async () => {

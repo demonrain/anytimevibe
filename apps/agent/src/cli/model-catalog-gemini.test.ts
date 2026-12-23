@@ -54,7 +54,7 @@ vi.mock("node:child_process", async (original) => {
           if (fs.realpathSync(request.params.cwd) !== fs.realpathSync(process.cwd()) || request.params.mcpServers.length) process.exit(5);
           const settings = JSON.parse(fs.readFileSync(path.join(process.cwd(), '.gemini', 'settings.json'), 'utf8'));
           if (settings.hooksConfig.enabled !== false || settings.admin.mcp.enabled !== false) process.exit(6);
-          if (mode === 'auth') {
+          if (mode === 'auth' || (mode === 'require-trust' && process.env.GEMINI_CLI_TRUST_WORKSPACE !== 'true')) {
             emit({ jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'Authentication required' } });
           } else if (mode === 'truncated') {
             process.exit(0);
@@ -104,6 +104,7 @@ beforeEach(async () => {
   io.mode = "ok"; io.model = "gemini-native-pro"; io.installed = true; io.pids = []; io.cwd = "";
   vi.stubEnv("GEMINI_MODEL", "");
   vi.stubEnv("GEMINI_CLI_HOME", "");
+  vi.stubEnv("GEMINI_CLI_TRUST_WORKSPACE", undefined);
   vi.stubEnv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", path.join(io.home, "system.json"));
   vi.stubEnv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", path.join(io.home, "defaults.json"));
 });
@@ -131,6 +132,18 @@ describe("Gemini model catalog discovery", () => {
     const result = await discover(true);
     expect(result.currentModel).toBe("gemini-new-native-model");
     expect(result.models.map(row => row.id)).toEqual(["auto", "gemini-new-native-model", "gemini-native-flash"]);
+  });
+
+  it("trusts only its own empty query directory so native authentication settings can load", async () => {
+    io.mode = "require-trust";
+    expect(await discover()).toMatchObject({ modelCatalogSource: "cli", currentModel: "gemini-native-pro" });
+  });
+
+  it("preserves an explicit untrusted environment during model discovery", async () => {
+    io.mode = "require-trust";
+    vi.stubEnv("GEMINI_CLI_TRUST_WORKSPACE", "false");
+    expect(await discover()).toMatchObject({ modelCatalogSource: "fallback", models: [] });
+    expect(process.env.GEMINI_CLI_TRUST_WORKSPACE).toBe("false");
   });
 
   it("falls back to only the explicitly configured model on an authentication error", async () => {

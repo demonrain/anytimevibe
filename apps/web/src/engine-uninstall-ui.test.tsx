@@ -8,7 +8,7 @@ function render(props: Partial<Parameters<typeof EngineManagementDialog>[0]> = {
   return renderToStaticMarkup(createElement(I18nProvider, null, createElement(EngineManagementDialog, {
     host: { id: "host", name: "My PC" } as Parameters<typeof EngineManagementDialog>[0]["host"],
     online: true, supported: true, nodeInstalled: true,
-    availableEngines: [{ engine: "pi", ready: true, version: "1.0.0" }], engineCapabilities: [],
+    availableEngines: [{ engine: "pi", ready: true, version: "1.0.0", uninstall: { supported: true, source: "npm" } }], engineCapabilities: [],
     onClose: () => {}, onInstallRuntime: () => {}, onInstall: () => {}, onUpdate: () => {},
     onRefresh: () => {}, onRefreshAll: () => {}, onUninstall: () => {}, ...props
   })));
@@ -20,6 +20,16 @@ function uninstallDisabled(markup: string): boolean {
 }
 
 describe("remote uninstall UI", () => {
+  it("disables unsupported installations and shows their host-provided explanation before clicking", () => {
+    const markup = render({ management: { supported: true, uninstallSupported: true, busyEngines: [] },
+      availableEngines: [{ engine: "pi", ready: true, uninstall: { supported: false, source: "pi-managed", reason: "此来源需要在电脑端手动处理" } }] });
+    expect(uninstallDisabled(markup)).toBe(true);
+    expect(markup).toContain("此来源需要在电脑端手动处理");
+  });
+  it("does not assume a legacy global flag guarantees uninstall for an individual engine", () => {
+    expect(uninstallDisabled(render({ management: { supported: true, uninstallSupported: true, busyEngines: [] },
+      availableEngines: [{ engine: "pi", ready: true }] }))).toBe(true);
+  });
   it("requires the new host capability rather than sending commands to legacy clients", () => {
     expect(uninstallDisabled(render({ management: { supported: true, busyEngines: [] } }))).toBe(true);
     expect(uninstallDisabled(render({ management: { supported: true, uninstallSupported: true, busyEngines: [] } }))).toBe(false);

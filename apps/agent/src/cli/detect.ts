@@ -11,6 +11,7 @@ import {
 } from "../windows-command";
 import { execFileWithTreeKill } from "./exec-file-tree-kill";
 import { safePathExists, canProbePathWithoutPrompt } from "./macos-fs";
+import { resolveEngineUninstallPlan } from "./engine-uninstall";
 
 const execFileAsync = promisify(execFile);
 
@@ -612,6 +613,7 @@ async function firstCursorBinary(candidates: Array<string | null | undefined>): 
 export async function detectAvailableEngines(options: {
   codexReady: boolean;
   codexVersion: string;
+  codexBinary?: string;
 }): Promise<CliEngineInfo[]> {
   clearEngineBinaryCache();
   let claudePath = await resolveEngineBinary("claude");
@@ -660,7 +662,7 @@ export async function detectAvailableEngines(options: {
   const antigravityVersion = parseAntigravityVersion(antigravityRaw);
   const piVersion = parsePiVersion(piRaw);
 
-  return [
+  const detected: CliEngineInfo[] = [
     {
       engine: "codex",
       ready: options.codexReady,
@@ -729,6 +731,19 @@ export async function detectAvailableEngines(options: {
         })
     }
   ];
+  // Reuse the paths already fingerprinted above, rather than repeat CLI/model probes.
+  const binaries: Record<CliEngine, string | null> = {
+    codex: options.codexReady ? (options.codexBinary && path.isAbsolute(options.codexBinary) ? options.codexBinary : await resolveCommandPath("codex")) : null,
+    claude: claudePath, cursor: cursorPath, grok: grokPath, antigravity: antigravityPath, gemini: geminiPath, pi: piPath
+  };
+  const npmCommand = (await resolveCommandPath(process.platform === "win32" ? "npm.cmd" : "npm")) || undefined;
+  const brewCommand = process.platform === "darwin" ? (await resolveCommandPath("brew")) || undefined : undefined;
+  return Promise.all(detected.map(async (info) => {
+    if (!info.ready) return info;
+    const plan = await resolveEngineUninstallPlan({ engine: info.engine, binary: binaries[info.engine] || "",
+      platform: process.platform, home: os.homedir(), localAppData: process.env.LOCALAPPDATA, npmCommand, brewCommand });
+    return { ...info, uninstall: plan.capability };
+  }));
 }
 
 export async function resolveEngineBinary(engine: Exclude<CliEngine, "codex">): Promise<string | null> {

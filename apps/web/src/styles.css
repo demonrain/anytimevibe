@@ -1418,6 +1418,7 @@ button.version-chip:disabled { cursor: default; }
 .engine-management-meta span { color: #747a73; font-size: 10px; flex: 0 0 auto; }
 .engine-management-meta code { display: block; min-width: 0; overflow: hidden; color: #26352b; font: 700 10px/1.35 "Cascadia Code", monospace; text-overflow: ellipsis; white-space: nowrap; }
 .engine-management-meta code.outdated { color: #9b341e; }
+.engine-uninstall-note { grid-column: 1 / -1; margin: 3px 0; color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .model-catalog-notice { grid-column: 1 / -1; margin: 6px 0; padding: 8px 10px; border-radius: 6px; background: #f7edcf; color: #745616; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .engine-management-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 5px; min-width: 0; }
 .engine-management-actions button { min-height: 32px; border: 1px solid #b8cec0; border-radius: 7px; background: #e4eee8; color: #28563c; padding: 6px 8px; font: inherit; font-size: 10px; font-weight: 850; cursor: pointer; white-space: nowrap; }

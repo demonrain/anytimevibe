@@ -282,6 +282,8 @@ describe("protocol crypto", () => {
       type: "host.status" as const,
       eventId: crypto.randomUUID(), occurredAt: now,
       online: true, name: "DEV", platform: "win32", codexVersion: "0.158.0", workspaces: [],
+      availableEngines: [{ engine: "claude" as const, ready: true, uninstall: { supported: true, source: "native" as const } },
+        { engine: "pi" as const, ready: true, uninstall: { supported: false, source: "pi-managed" as const, reason: "手动卸载" } }],
       engineManagement: {
         supported: true as const,
         busyEngines: ["pi" as const],

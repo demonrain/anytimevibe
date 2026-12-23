@@ -3496,7 +3496,7 @@ export function App() {
       }));
       return;
     }
-    if (action === "uninstall" && management.uninstallSupported !== true) return;
+    if (action === "uninstall" && (management.uninstallSupported !== true || engineInfo?.uninstall?.supported !== true)) return;
     if ((action === "update" || action === "uninstall") && cliEngine && !engineInfo?.ready) {
       setEngineMaintenanceRequests((current) => ({
         ...current,
@@ -5657,7 +5657,8 @@ export function EngineManagementDialog({
         hostName={host.name} engine={uninstallEngine}
         disabled={!online || management?.uninstallSupported !== true || globalBusy
           || management.busyEngines.includes(uninstallEngine)
-          || !availableEngines.some((item) => item.engine === uninstallEngine && item.ready)}
+          || !availableEngines.some((item) => item.engine === uninstallEngine && item.ready && item.uninstall?.supported === true)}
+        note={availableEngines.find((item) => item.engine === uninstallEngine)?.uninstall?.reason}
         onCancel={() => setUninstallEngine(null)}
         onConfirm={() => {
           const engine = uninstallEngine;
@@ -5694,6 +5695,9 @@ export function EngineManagementDialog({
           const engineOperation = operation?.cliEngine === engine ? operation : undefined;
           const engineBusy = management?.busyEngines.includes(engine) ?? false;
           const installed = Boolean(info?.ready);
+          const uninstallReason = info?.uninstall?.reason || (info?.uninstall?.supported === true ? "" : t("engineUninstallNeedsCheck"));
+          const installSource = info?.uninstall?.source === "npm" ? "npm" : info?.uninstall?.source === "homebrew" ? "Homebrew"
+            : info?.uninstall?.source === "native" ? t("engineInstallSourceNative") : info?.uninstall?.source === "pi-managed" ? "Pi managed" : t("engineInstallSourceUnknown");
           const upToDate = Boolean(installed && info?.latestVersion && info.updateAvailable === false);
           const isThisRequest = request?.cliEngine === engine;
           const rowBusy = globalBusy && (isThisRequest || engineOperation?.commandId === request?.commandId);
@@ -5708,6 +5712,8 @@ export function EngineManagementDialog({
               <div><span>{t("engineModelCount")}</span><code>{engine === "gemini" && capability?.modelCatalogSource !== "cli" && !capability?.models.length ? "—" : capability?.models.length ?? "—"}</code></div>
               <div><span>{t("engineCatalogSource")}</span><code>{engine === "gemini" && capability?.modelCatalogSource === "fallback" ? t("engineCatalogUnavailable") : sourceLabel(capability?.modelCatalogSource)}</code></div>
               <GeminiModelCatalogNotice capability={capability} />
+              {installed && <div><span>{t("engineInstallSource")}</span><code>{installSource}</code></div>}
+              {installed && uninstallReason && <p className="engine-uninstall-note">{uninstallReason}</p>}
             </div>
             <div className="engine-management-actions">
               {engineOperation && <span className={`engine-row-phase ${engineOperation.phase}`}>{phaseLabel(engineOperation.phase)}</span>}
@@ -5724,7 +5730,8 @@ export function EngineManagementDialog({
                 onClick={() => void onRefresh(engine)}
               >{rowBusy && request?.action === "refresh" ? (actionLabel || t("engineRefreshing")) : t("engineRefresh")}</button>
               {installed && <button type="button" className="engine-uninstall"
-                disabled={!online || !supported || management?.uninstallSupported !== true || globalBusy || engineBusy}
+                title={uninstallReason || undefined}
+                disabled={!online || !supported || management?.uninstallSupported !== true || info?.uninstall?.supported !== true || globalBusy || engineBusy}
                 onClick={() => setUninstallEngine(engine)}
               >{rowBusy && request?.action === "uninstall" ? t("engineUninstalling") : t("engineUninstall")}</button>}
             </div>
@@ -5735,14 +5742,15 @@ export function EngineManagementDialog({
   </div>;
 }
 
-export function EngineUninstallConfirmation({ hostName, engine, disabled, onCancel, onConfirm }: {
-  hostName: string; engine: CliEngine; disabled: boolean; onCancel(): void; onConfirm(): void;
+export function EngineUninstallConfirmation({ hostName, engine, disabled, note, onCancel, onConfirm }: {
+  hostName: string; engine: CliEngine; disabled: boolean; note?: string | undefined; onCancel(): void; onConfirm(): void;
 }) {
   const { t } = useI18n();
   return <section className="engine-uninstall-confirm" role="alertdialog" aria-labelledby="engine-uninstall-title" aria-describedby="engine-uninstall-description">
     <h3 id="engine-uninstall-title">{t("engineUninstallConfirm")} · {cliEngineLabel(engine)}</h3>
     <p>{hostName}</p>
     <p id="engine-uninstall-description">{t("engineUninstallRetainHint")}</p>
+    {note && <p>{note}</p>}
     <div className="engine-management-actions">
       <button type="button" className="secondary" onClick={onCancel}>{t("engineUninstallCancel")}</button>
       <button type="button" className="engine-uninstall" disabled={disabled} onClick={onConfirm}>{t("engineUninstallConfirm")}</button>
