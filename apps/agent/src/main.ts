@@ -630,14 +630,19 @@ const turnQueueByThread = new Map<string, QueuedTurnStart[]>();
 type PendingCodexSteering = {
   queued: QueuedTurnStart;
   interruptedTurnId: string;
-  phase: "interrupting" | "priorityStarting" | "priority" | "resumingStarting" | "resuming";
+  /** A linked stack: the newest priority task must finish before its parent resumes. */
+  parent?: PendingCodexSteering;
+  interruptedTask?: Omit<QueuedTurnStart, "commandId">;
+  phase: "interrupting" | "priorityStarting" | "priority" | "resumingStarting" | "resuming" | "finishing";
   priorityTurnId?: string;
   resumeTurnId?: string;
   /** Intermediate turns share the original baseline; sync Diff only at the final boundary. */
   preserveDiffBaseline?: boolean;
 };
-/** A priority queue item temporarily owns the thread while the original turn is resumed. */
+/** Top of each task's priority/recovery stack. Stop deletes the entire chain. */
 const pendingCodexSteeringByThread = new Map<string, PendingCodexSteering>();
+/** Bounded tombstones for native starts that return only after their handover was cancelled. */
+const cancelledCodexSteeringTurnIds = new Set<string>();
 /** Prevent two steering requests from consuming the same queued item concurrently. */
 const queueSteeringInFlight = new Set<string>();
 /** Covers the gap between accepting turn.start and activeTurnByThread being set. */
@@ -996,7 +1001,28 @@ function codexSteeringTransitionTurnId(threadId: string): string | undefined {
   return undefined;
 }
 
+/** Bind before turn.started reaches the web, so a subsequent insertion is safe. */
+function bindCodexSteeringTurn(threadId: string, steering: PendingCodexSteering, turnId: string): void {
+  if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
+  if (steering.phase === "priorityStarting") {
+    steering.priorityTurnId = turnId;
+    steering.phase = "priority";
+  } else if (steering.phase === "resumingStarting") {
+    steering.resumeTurnId = turnId;
+    steering.phase = "resuming";
+    if (steering.parent) {
+      // The new native turn represents the parent's suspended work, not a
+      // separate priority item. Transfer ownership without a terminal event.
+      const parent = steering.parent;
+      if (parent.phase === "priority") parent.priorityTurnId = turnId;
+      else parent.resumeTurnId = turnId;
+      pendingCodexSteeringByThread.set(threadId, parent);
+    }
+  }
+}
+
 async function startCodexSteeringFollowUp(threadId: string, steering: PendingCodexSteering): Promise<void> {
+  if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
   const queued = steering.queued;
   steering.phase = "priorityStarting";
   queuedCommandIds.delete(queued.commandId);
@@ -1011,30 +1037,52 @@ async function startCodexSteeringFollowUp(threadId: string, steering: PendingCod
     ...(queued.fast === true || queued.fast === false ? { fast: queued.fast } : {})
   };
   turnStartingByThread.delete(threadId);
-  await handleCommandImpl(queuedCommand);
+  await handleCommandImpl(queuedCommand, steering);
+  if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
   const priorityTurnId = activeTurnByThread.get(threadId);
   if (!priorityTurnId) throw new Error("插队任务未能启动");
-  steering.priorityTurnId = priorityTurnId;
-  steering.phase = "priority";
+  bindCodexSteeringTurn(threadId, steering, priorityTurnId);
 }
 
 async function resumeCodexOriginalTask(threadId: string, steering: PendingCodexSteering): Promise<void> {
+  if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
   steering.phase = "resumingStarting";
+  const target = steering.interruptedTask;
+  const stored = taskStore.get(threadId);
+  if (stored && target) {
+    // A priority turn may have changed these values. Restore even absent values
+    // so its model/effort/fast setting cannot leak into the suspended task.
+    if (target.permissionMode) stored.permissionMode = target.permissionMode;
+    else delete stored.permissionMode;
+    if (target.model) stored.model = target.model;
+    else delete stored.model;
+    if (target.reasoningEffort) stored.reasoningEffort = target.reasoningEffort;
+    else delete stored.reasoningEffort;
+    if (target.fast !== undefined) stored.fast = target.fast;
+    else delete stored.fast;
+    await taskStore.upsert(stored);
+    if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
+  }
   const resumeCommand: ClientCommand = {
     type: "turn.start",
     commandId: crypto.randomUUID(),
     threadId,
-    // The original Codex thread retains its transcript and file state. Make the
-    // handoff explicit so the model continues instead of treating the priority
-    // request as a replacement for the original task.
+    // Identify this layer explicitly; a generic 'original task' is ambiguous
+    // after several nested interruptions. The native thread keeps all history.
     prompt: "Continue the original task from before the priority task. Review the previous context and finish any remaining work without repeating completed work."
+      + (target?.prompt ? "\n\nResume ONLY this suspended request (not any outer suspended task):\n" + JSON.stringify(target.prompt)
+        + "\nOther suspended tasks will be resumed separately." : ""),
+    ...(target?.permissionMode ? { permissionMode: target.permissionMode } : {}),
+    ...(target?.model ? { model: target.model } : {}),
+    ...(target?.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
+    ...(target?.fast !== undefined ? { fast: target.fast } : {})
   };
   turnStartingByThread.delete(threadId);
-  await handleCommandImpl(resumeCommand);
+  await handleCommandImpl(resumeCommand, steering);
+  if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
   const resumeTurnId = activeTurnByThread.get(threadId);
   if (!resumeTurnId) throw new Error("原任务恢复回合未能启动");
-  steering.resumeTurnId = resumeTurnId;
-  steering.phase = "resuming";
+  bindCodexSteeringTurn(threadId, steering, resumeTurnId);
 }
 
 // ── Deleted task tombstones (skip on future sync/import) ─────────────────
@@ -5004,7 +5052,9 @@ async function recoverAfterCodexAppServerExit(detail: string): Promise<void> {
       // thread may be multi-cli only
       try { await publishStoredTaskSnapshot(threadId); } catch { /* ignore */ }
     }
-    scheduleDrainTurnQueue(threadId);
+    // A failed priority/recovery chain needs an explicit user decision. Keep
+    // unstarted items queued rather than immediately retrying after a crash.
+    if (!steering) scheduleDrainTurnQueue(threadId);
   }
 }
 
@@ -5401,17 +5451,36 @@ async function startCodexTurn(options: {
   reasoningEffort?: ReasoningEffort;
   fast?: boolean;
   permissionMode?: PermissionMode;
+  /** Internal handovers must not launch/retry after Stop or app-server recovery. */
+  isCancelled?: () => boolean;
 }): Promise<any> {
+  if (options.isCancelled?.()) return null;
   const turnPayload = buildCodexTurnPayload(options);
+  let result: any;
   try {
-    return await codex!.request("turn/start", turnPayload);
+    result = await codex!.request("turn/start", turnPayload);
   } catch {
-    return codex!.request("turn/start", {
+    if (options.isCancelled?.()) return null;
+    result = await codex!.request("turn/start", {
       threadId: options.threadId,
       clientUserMessageId: options.commandId,
       input: [{ type: "text", text: options.prompt, text_elements: [] }]
     });
   }
+  if (options.isCancelled?.()) {
+    const turnId = String(result?.turn?.id || "");
+    if (turnId) {
+      cancelledCodexSteeringTurnIds.add(turnId);
+      if (cancelledCodexSteeringTurnIds.size > 128) {
+        cancelledCodexSteeringTurnIds.delete(cancelledCodexSteeringTurnIds.values().next().value!);
+      }
+      if (activeTurnByThread.get(options.threadId) === turnId) activeTurnByThread.delete(options.threadId);
+      if (activeNativeCodexTurns.get(options.threadId) === turnId) activeNativeCodexTurns.delete(options.threadId);
+      await codex?.request("turn/interrupt", { threadId: options.threadId, turnId }).catch(() => undefined);
+    }
+    return null;
+  }
+  return result;
 }
 
 async function persistAndPublishRunInfo(threadId: string, turnId: string, runInfo: RunInfo): Promise<void> {
@@ -6144,7 +6213,7 @@ function commandEngine(command: ClientCommand): CliEngine | undefined {
   return undefined;
 }
 
-async function handleCommandImpl(command: ClientCommand): Promise<void> {
+async function handleCommandImpl(command: ClientCommand, steeringOwner?: PendingCodexSteering): Promise<void> {
   const engine = commandEngine(command);
   let release: (() => void) | undefined;
   const reservesClient = !["host.client.update", "host.refresh", "host.directory.list"].includes(command.type);
@@ -6166,7 +6235,7 @@ async function handleCommandImpl(command: ClientCommand): Promise<void> {
   }
   if (reservesClient) clientOperations++;
   try {
-    await handleCommandBody(command);
+    await handleCommandBody(command, steeringOwner);
   } finally {
     release?.();
     if (reservesClient) clientOperations--;
@@ -6174,7 +6243,10 @@ async function handleCommandImpl(command: ClientCommand): Promise<void> {
   }
 }
 
-async function handleCommandBody(command: ClientCommand): Promise<void> {
+async function handleCommandBody(command: ClientCommand, steeringOwner?: PendingCodexSteering): Promise<void> {
+  let startedCodexTurnId: string | undefined;
+  const isSteeringCancelled = () => Boolean(steeringOwner
+    && (command.type !== "turn.start" || pendingCodexSteeringByThread.get(command.threadId) !== steeringOwner));
   if (command.type === "host.client.update") {
     try {
       if (!clientUpdateController) throw new Error("客户端更新控制器尚未就绪。");
@@ -6287,34 +6359,76 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
   if (command.type === "turn.queue.steer") {
     const list = turnQueueByThread.get(command.threadId) ?? [];
     const queued = list.find((item) => item.commandId === command.queueCommandId);
-    if (!queued) throw new Error("鎸囧畾鐨勬帓闃熸寚浠ゅ凡涓嶅瓨鍦ㄦ垨宸插畬鎴愶紝璇峰埛鏂颁换鍔￠樁娈点€�");
+    if (!queued) throw new Error("指定的排队指令已不存在或已完成，请刷新后重试");
     if (queueSteeringInFlight.has(command.queueCommandId)) {
-      throw new Error("鎸囧畾鐨勬帓闃熸寚浠ｅ凡鍦ㄥ鐞嗕腑");
+      throw new Error("该排队指令正在处理，请勿重复点击");
     }
-    if (pendingCodexSteeringByThread.has(command.threadId)) {
-      throw new Error("当前已有插队任务正在执行，请稍后再试");
+    const parent = pendingCodexSteeringByThread.get(command.threadId);
+    if (parent && parent.phase !== "priority" && parent.phase !== "resuming") {
+      throw new Error("正在切换任务，请待当前回合启动后再插队运行");
     }
-    queueSteeringInFlight.add(command.queueCommandId);
-    try {
-      if (activeTurnByThread.get(command.threadId) !== command.turnId) {
-        throw new Error("当前任务回合已发生变化，请刷新后重试");
+    const stored = taskStore.get(command.threadId);
+    if ((stored?.engine || resolveActivityEngine(command.threadId)) !== "codex") {
+      throw new Error("只有 Codex 任务支持插队运行");
+    }
+    if (activeTurnByThread.get(command.threadId) !== command.turnId) {
+      throw new Error("当前任务回合已发生变化，请刷新后重试");
+    }
+    const interruptedPrompt = parent
+      ? (parent.phase === "priority" ? parent.queued.prompt : parent.interruptedTask?.prompt)
+      : stored?.messages.filter((message) => message.role === "user").at(-1)?.text;
+    // runInfo may still describe the previous turn while its relay write yields.
+    // Use saved settings first, then fill unknowns from the native resume reply.
+    const model = stored?.model;
+    const reasoningEffort = stored?.reasoningEffort;
+    const steering: PendingCodexSteering = {
+      queued, ...(parent ? { parent } : {}), interruptedTurnId: command.turnId, phase: "interrupting",
+      preserveDiffBaseline: true,
+      interruptedTask: {
+        prompt: interruptedPrompt || "", permissionMode: stored?.permissionMode ?? "ask-for-approval",
+        ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}),
+        fast: stored?.fast ?? false
       }
+    };
+    // Reserve synchronously, before persistence or relay writes yield. Requests
+    // for two different queue items must not overwrite each other's stack frame.
+    pendingCodexSteeringByThread.set(command.threadId, steering);
+    queueSteeringInFlight.add(command.queueCommandId);
+    const stillInterrupting = () => pendingCodexSteeringByThread.get(command.threadId) === steering && steering.phase === "interrupting";
+    try {
       const next = list.filter((item) => item.commandId !== command.queueCommandId);
       if (next.length) turnQueueByThread.set(command.threadId, next);
       else turnQueueByThread.delete(command.threadId);
       await persistTurnQueue();
       await publishTurnQueueUpdated(command.threadId);
-      pendingCodexSteeringByThread.set(command.threadId, {
-        queued,
-        interruptedTurnId: command.turnId,
-        phase: "interrupting"
-      });
+      if (!stillInterrupting()) return;
       await ensureCodex();
-      await codex!.request("thread/resume", { threadId: command.threadId });
+      if (!stillInterrupting()) return;
+      const resumed = await codex!.request("thread/resume", { threadId: command.threadId });
+      if (!stillInterrupting()) return;
+      const nativeTurn = resumed?.thread?.turns?.find((turn: Record<string, any>) => String(turn.id) === command.turnId);
+      const target = steering.interruptedTask!;
+      const nativeModel = nativeTurn?.model || resumed?.model;
+      const nativeEffort = nativeTurn?.reasoningEffort || resumed?.reasoningEffort;
+      if (!target.model && typeof nativeModel === "string" && nativeModel.trim()) target.model = nativeModel.trim();
+      if (!target.reasoningEffort && ["none", "minimal", "low", "medium", "high", "xhigh"].includes(nativeEffort)) {
+        target.reasoningEffort = nativeEffort as ReasoningEffort;
+      }
+      if (!parent) {
+        // Prefer the native turn's exact request for imported sessions. Stored
+        // transcripts can lag behind a task that was started on the desktop.
+        const prompt = nativeTurn && threadToSnapshot({ turns: [nativeTurn] }).messages
+          .filter((message) => message.role === "user").map((message) => message.text).join("\n\n");
+        if (prompt) target.prompt = prompt;
+      }
       await codex!.request("turn/interrupt", { threadId: command.threadId, turnId: command.turnId });
       logInfo("已请求中断当前回合并准备插队运行", command.threadId.slice(0, 8));
     } catch (error) {
-      pendingCodexSteeringByThread.delete(command.threadId);
+      // A Stop or a completed native handover may have taken ownership while
+      // the RPC was pending. Never resurrect cancelled or already-started work.
+      if (!stillInterrupting()) return;
+      if (parent) pendingCodexSteeringByThread.set(command.threadId, parent);
+      else pendingCodexSteeringByThread.delete(command.threadId);
       await restoreSteeringQueueItem(command.threadId, queued);
       throw error;
     } finally {
@@ -6531,6 +6645,7 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
       return;
     }
     if (command.type === "turn.start") {
+      if (isSteeringCancelled()) return;
       // If this thread already has a running turn, durable-queue the follow-up
       // so closing the browser does not drop it (web localStorage alone is not enough).
       if (isThreadTurnBusy(command.threadId)) {
@@ -6623,6 +6738,7 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
         const codexCwd = stored?.cwd || "";
         if (codexCwd) await ensureCodexTrustedAndReady(codexCwd);
         else await ensureCodex();
+        if (isSteeringCancelled()) return;
         if (stored) {
           stored.permissionMode = mode;
           if (command.model) {
@@ -6635,7 +6751,9 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
           if (command.fast !== undefined) stored.fast = command.fast;
           await taskStore.upsert(stored);
         }
+        if (isSteeringCancelled()) return;
         await codex!.request("thread/resume", threadResumeParams(command.threadId, mode));
+        if (isSteeringCancelled()) return;
         await appendStoredUserPrompt(command.threadId, command.prompt);
         startLocalActivity(command.threadId, command.prompt, "继续远程任务", "codex");
         const model = command.model || stored?.model;
@@ -6652,14 +6770,19 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
           permissionMode: mode,
           ...(model ? { model } : {}),
           ...(effort ? { reasoningEffort: effort } : {}),
-          ...(fast !== undefined ? { fast } : {})
+          ...(fast !== undefined ? { fast } : {}),
+          ...(steeringOwner ? { isCancelled: isSteeringCancelled } : {})
         });
+        if (!result) return;
+        startedCodexTurnId = String(result.turn.id);
         activeTurnByThread.set(command.threadId, String(result.turn.id));
         if (stored) {
           stored.status = "active";
           stored.updatedAt = Date.now() / 1000;
           await taskStore.upsert(stored);
         }
+        if (isSteeringCancelled()) return;
+        if (steeringOwner) bindCodexSteeringTurn(command.threadId, steeringOwner, String(result.turn.id));
         await publish({ type: "turn.started", eventId: crypto.randomUUID(), occurredAt: new Date().toISOString(), threadId: command.threadId, turnId: result.turn.id, prompt: command.prompt }, true);
         await persistAndPublishRunInfo(command.threadId, String(result.turn.id), await codexRunInfo(model, effort, fast));
         return;
@@ -6674,8 +6797,8 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
     if (command.type === "turn.interrupt") {
       // Stop cancels both the active turn and any durable follow-ups for this thread.
       logWarn("收到 turn.interrupt，停止任务并清空队列", command.threadId.slice(0, 8));
-      await clearTurnQueue(command.threadId);
       pendingCodexSteeringByThread.delete(command.threadId);
+      await clearTurnQueue(command.threadId);
       const stored = taskStore.get(command.threadId);
       const listed = publicState.tasks.find((item) => item.threadId === command.threadId);
       const engine = stored?.engine || listed?.engine;
@@ -6707,13 +6830,15 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
         return;
       }
       await ensureCodex();
+      const interruptedTurnId = activeTurnByThread.get(command.threadId) || command.turnId;
       await Promise.race([
-        codex!.request("turn/interrupt", { threadId: command.threadId, turnId: command.turnId }).catch(() => undefined),
+        codex!.request("turn/interrupt", { threadId: command.threadId, turnId: interruptedTurnId }).catch(() => undefined),
         new Promise((resolve) => setTimeout(resolve, 5000))
       ]);
       finishLocalActivity(command.threadId, "interrupted");
       activeTurnByThread.delete(command.threadId);
       turnStartingByThread.delete(command.threadId);
+      if (stored) await taskStore.setStatus(command.threadId, "interrupted");
       await flushRemoteDeltas();
       await publish({ type: "turn.completed", eventId: crypto.randomUUID(), occurredAt: new Date().toISOString(), threadId: command.threadId, turnId: command.turnId, status: "interrupted" }, true, "completed");
       return;
@@ -6887,6 +7012,13 @@ async function handleCommandBody(command: ClientCommand): Promise<void> {
       }, false);
     }
   } catch (error) {
+    if (isSteeringCancelled()) return;
+    if (steeringOwner && startedCodexTurnId) {
+      // Native acceptance is authoritative. A relay/storage failure after it
+      // must not requeue an already running priority task or lose its parent.
+      logWarn("插队回合已启动，状态同步暂时失败", error instanceof Error ? error.message : String(error));
+      return;
+    }
     if (localThreadId) {
       finishLocalActivity(localThreadId, "failed");
       activeTurnByThread.delete(localThreadId);
@@ -7006,7 +7138,15 @@ async function handleCodexMessage(message: Record<string, any>): Promise<void> {
   const threadId = codexMessageThreadId(message);
   const generation = codexMessageGeneration;
   const turnId = String(message.params?.turn?.id ?? message.params?.turnId ?? "");
-  if (threadId && message.method === "turn/started") activeNativeCodexTurns.set(threadId, turnId);
+  if (cancelledCodexSteeringTurnIds.has(turnId)) return;
+  if (threadId && message.method === "turn/started") {
+    activeNativeCodexTurns.set(threadId, turnId);
+    // A native start can precede its RPC reply and the serialized callback.
+    // Record acceptance immediately so crash recovery never requeues that work.
+    const steering = pendingCodexSteeringByThread.get(threadId);
+    if (turnId && steering?.phase === "priorityStarting") steering.priorityTurnId = turnId;
+    if (turnId && steering?.phase === "resumingStarting") steering.resumeTurnId = turnId;
+  }
   if (threadId && message.method === "turn/completed"
     && turnId && activeNativeCodexTurns.get(threadId) === turnId) activeNativeCodexTurns.delete(threadId);
   if (threadId && message.method === "thread/closed") activeNativeCodexTurns.delete(threadId);
@@ -7030,6 +7170,9 @@ async function handleCodexMessage(message: Record<string, any>): Promise<void> {
 }
 
 async function handleCodexMessageBody(message: Record<string, any>, generation = codexMessageGeneration): Promise<void> {
+  // A started callback can already be queued behind the handover that Stop
+  // cancelled. Do not let it resurrect the native turn after the RPC returns.
+  if (cancelledCodexSteeringTurnIds.has(String(message.params?.turn?.id ?? message.params?.turnId ?? ""))) return;
   const nativeThreadId = codexMessageThreadId(message);
   if (message.method === "thread/status/changed" && nativeThreadId) {
     const status = message.params?.status;
@@ -7268,6 +7411,9 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
       steering.phase = continuation === "priority" ? "priorityStarting" : "resumingStarting";
       steering.preserveDiffBaseline = true;
     } else {
+      // Block new insertions while terminal bookkeeping yields. Only successful
+      // priority work resumes its parent; a real failure/Stop ends the chain.
+      if (steering) steering.phase = "finishing";
       finishLocalActivity(threadId, turnStatus);
     }
     await flushRemoteDeltas();
@@ -7315,11 +7461,13 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
           ...(finalTurnUsage ? { turnContextUsage: finalTurnUsage } : {})
         }, false).catch(() => undefined);
       }
-      const detail = continuation === "priority" ? "正在切换至插队任务…" : "插队任务已完成，正在继续原任务…";
+      const detail = continuation === "priority" ? "正在切换至插队任务…"
+        : steering.parent ? "插队任务已完成，正在恢复上一层任务…" : "插队任务已完成，正在继续原任务…";
       appendLocalActivityStage(threadId, detail);
       await publish({
         type: "turn.delta", eventId: crypto.randomUUID(), occurredAt: new Date().toISOString(),
-        threadId, turnId, itemId: continuation === "priority" ? "stage:priority-switch" : "stage:original-resume", delta: detail
+        threadId, turnId, itemId: continuation === "priority" ? "stage:priority-switch"
+          : steering.parent ? "stage:priority-resume" : "stage:original-resume", delta: detail
       }, false).catch(() => undefined);
       // A user stop can cancel the handover while the relay write yields.
       if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
@@ -7330,13 +7478,18 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
         if (pendingCodexSteeringByThread.get(threadId) !== steering) return;
         pendingCodexSteeringByThread.delete(threadId);
         turnStartingByThread.delete(threadId);
-        if (continuation === "priority") await restoreSteeringQueueItem(threadId, steering.queued).catch(() => undefined);
+        if (continuation === "priority" && !steering.priorityTurnId) await restoreSteeringQueueItem(threadId, steering.queued).catch(() => undefined);
         finishLocalActivity(threadId, "failed");
         if (taskStore.get(threadId)) await taskStore.setStatus(threadId, "failed");
         await publish({
           type: "error", eventId: crypto.randomUUID(), occurredAt: new Date().toISOString(), threadId,
           message: (continuation === "priority" ? "插队任务启动失败：" : "原任务恢复失败：") + (error instanceof Error ? error.message : String(error))
         }, true).catch(() => undefined);
+        await publish({
+          type: "turn.completed", eventId: crypto.randomUUID(), occurredAt: new Date().toISOString(),
+          threadId, turnId, status: "failed",
+          errorMessage: error instanceof Error ? error.message : String(error)
+        }, true, "completed").catch(() => undefined);
       }
       return;
     }
@@ -7395,50 +7548,14 @@ async function handleCodexMessageBody(message: Record<string, any>, generation =
     // Refresh snapshot so final assistant text / lastDiff / system errors are complete.
     // Touch updatedAt so web/agent lists reorder by last activity (not create time).
     try { await publishThread(threadId, { touch: true }); } catch { /* ignore */ }
-    if (steering?.phase === "interrupting" && steering.interruptedTurnId === turnId) {
-      try {
-        await startCodexSteeringFollowUp(threadId, steering);
-      } catch (error) {
-        pendingCodexSteeringByThread.delete(threadId);
-        await restoreSteeringQueueItem(threadId, steering.queued).catch(() => undefined);
-        await publish({
-          type: "error",
-          eventId: crypto.randomUUID(),
-          occurredAt: new Date().toISOString(),
-          threadId,
-          message: `插队任务启动失败：${error instanceof Error ? error.message : String(error)}`
-        }, true).catch(() => undefined);
-      }
-      return;
-    }
-    if (steering?.phase === "priorityStarting") {
-      steering.priorityTurnId = turnId;
-      steering.phase = "priority";
-    }
-    if (steering?.phase === "priority" && steering.priorityTurnId === turnId) {
-      try {
-        await resumeCodexOriginalTask(threadId, steering);
-      } catch (error) {
-        pendingCodexSteeringByThread.delete(threadId);
-        await publish({
-          type: "error",
-          eventId: crypto.randomUUID(),
-          occurredAt: new Date().toISOString(),
-          threadId,
-          message: `原任务恢复失败：${error instanceof Error ? error.message : String(error)}`
-        }, true).catch(() => undefined);
-      }
-      return;
-    }
-    if (steering?.phase === "resumingStarting") {
-      steering.resumeTurnId = turnId;
-      steering.phase = "resuming";
-    }
-    if (steering?.phase === "resuming" && steering.resumeTurnId === turnId) {
+    if (steering && pendingCodexSteeringByThread.get(threadId) === steering) {
       pendingCodexSteeringByThread.delete(threadId);
+      if (!steering.priorityTurnId && steering.interruptedTurnId === turnId) {
+        await restoreSteeringQueueItem(threadId, steering.queued).catch(() => undefined);
+      }
     }
     // Codex turn finished — drain durable follow-up prompts for this thread.
-    scheduleDrainTurnQueue(threadId);
+    if (!steering || (succeeded && !errorMessage)) scheduleDrainTurnQueue(threadId);
     void maybeReloadCodexAppServerWhenIdle().catch(handleError);
   }
   // Reasoning streams — without these, long xhigh turns stay on「等待引擎输出…」with an empty pane.

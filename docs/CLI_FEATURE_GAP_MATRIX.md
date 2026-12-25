@@ -1,6 +1,6 @@
 # CLI 差异化能力与接入规划
 
-更新时间：2026-08-27
+更新时间：2026-12-25（Codex 插队恢复部分）
 
 本文件基于当前 AnytimeVibe 适配器和协议实现整理。表中的“已接入”指代码已经有稳定路径；“可模拟”指可以用产品层行为近似，但不应对用户宣称是引擎原生能力；“未接入”指当前没有协议或适配器支持。
 
@@ -11,7 +11,7 @@
 | 创建/继续会话 | 已接入：app-server `thread/start`、`turn/start`、resume | 已接入：`-p`、`--resume` | 已接入：`-p`、`--resume` | 已接入：print、`--resume` | 已接入：print、`--conversation` |
 | 当前回合追加方向（steering） | **原生已接入**：`turn/steer`，不创建新回合 | 未接入原生 API；只能停止后 resume 或排队 | 未接入原生 API；只能停止后 resume 或排队 | 未接入原生 API；当前仅有 plan/question 交互 | 未发现等价 RPC；只能停止后重新运行 |
 | 等待队列 | 已接入：每线程持久化 FIFO | 同一产品队列，CLI 本身无感知 | 同一产品队列，CLI 本身无感知 | 同一产品队列，CLI 本身无感知 | 同一产品队列，CLI 本身无感知 |
-| 队列插队/优先级 | **未接入**：`enqueueTurnStart` 只 `push` 到尾部 | 同左 | 同左 | 同左 | 同左 |
+| 队列插队/优先级 | **已接入产品层抢占**：队列项插队、多层后进先出恢复；不是原生执行栈 | 仅 FIFO，未接入抢占恢复 | 仅 FIFO，未接入抢占恢复 | 仅 FIFO，未接入抢占恢复 | 仅 FIFO，未接入抢占恢复 |
 | 计划/目标模式 | 当前没有独立的 `plan/goal/collaboration` 协议字段；权限和 prompt 可近似 | 当前只传 `--permission-mode`，没有产品级目标模式 | 当前只传权限和 reasoning effort | 有原生计划工具并已转换为 Web 审批卡 | 有显式 `--mode plan`，当前映射到 `ask-for-approval` |
 | 命令/文件审批 | 原生 server request，支持 command/file/permission/input/elicitation | headless 无可靠交互卡，主要靠 `acceptEdits`/allowlist | headless 主要靠 `--always-approve` 或工具 allowlist；ACP 可增强 | plan/question 已接入；普通工具审批能力有限 | headless Ask 不能停留在 TTY，主要靠 mode 参数 |
 | 中途停止 | 原生 `turn/interrupt` | kill 进程树 | kill 进程树 | kill 进程树，另有结果后强制退出 | kill 进程树 |
@@ -32,6 +32,8 @@ Pi 通过 `pi --mode rpc --approve` 接入，使用 `~/.pi/agent/sessions` JSONL
 
 普通 `turn.steer` 仍保留 Codex 原生“向当前回合追加方向”的语义。队列中的“插队运行”是另一条产品路径：先中断当前回合，执行选中的队列项，再在同一线程发送恢复提示继续原任务；它不冒充同一个原生 turn，也不保证恢复隐式模型状态。
 
+插队运行已支持嵌套恢复：A → B → C 后，按 C → B → A 完成。每层记录被暂停的请求及已知运行配置，恢复时重绑新的原生 turn ID；只有最外层完成后才发布产品任务完成和最终 Diff。切换阶段串行保护，正常运行的插队回合或恢复回合均可再次被插队。停止会清空整条恢复链；真实失败和进程退出不自动重建恢复链，未启动项归还等待队列，已启动项不重复入队。
+
 建议产品定义三个明确的动作：
 
 | 产品动作 | 语义 | 可用引擎 |
@@ -45,7 +47,7 @@ Web 应在按钮上显示能力状态。对 Claude/Cursor/Grok/Antigravity，不
 
 ### 2.2 队列插队模式
 
-当前队列只有 `push`、单项取消和清空，见 [`enqueueTurnStart`](H:/git/anytimevibe/apps/agent/src/main.ts:772)。插队至少有两种不同语义，必须分开设计：
+普通等待队列使用 `push`、单项取消和清空，见 [`enqueueTurnStart`](../apps/agent/src/main.ts)；Codex 另通过 `turn.queue.steer` 实现抢占与恢复。插队有两种不同语义，必须分开设计：
 
 - **队头插入（推荐首版）**：当前回合不受影响，新指令排到等待队列第一位。风险低，实现只需增加 `position: "front" | "back"` 或 `priority`，并持久化排序键。
 - **抢占当前回合**：Codex 插队运行已采用这一语义。需要保存中断状态、部分输出和恢复阶段；对非 Codex 引擎不是原生能力，失败时容易造成重复执行或上下文丢失。

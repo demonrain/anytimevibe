@@ -759,6 +759,9 @@ export function codexTransitionHint(messages: Task["messages"], activeTurnId: st
   if (messages.some((message) => message.id === "assistant:" + activeTurnId + ":stage:priority-switch")) {
     return locale === "en" ? "Switching to the priority task…" : "正在切换至插队任务…";
   }
+  if (messages.some((message) => message.id === "assistant:" + activeTurnId + ":stage:priority-resume")) {
+    return locale === "en" ? "Priority task completed. Resuming the previous task…" : "插队任务已完成，正在恢复上一层任务…";
+  }
   if (messages.some((message) => message.id === "assistant:" + activeTurnId + ":stage:original-resume")) {
     return locale === "en" ? "Priority task completed. Resuming the original task…" : "插队任务已完成，正在继续原任务…";
   }

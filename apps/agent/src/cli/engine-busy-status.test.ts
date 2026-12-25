@@ -45,6 +45,7 @@ function fixture(fail = false) {
     publish: async () => {},
     codexMessageThreadId: (message: { params?: { threadId?: string } }) => message.params?.threadId || "",
     codexMessageGeneration: 0, codexMessageChains: new Map(),
+    cancelledCodexSteeringTurnIds: new Set(),
     codexThreads: { observeItem: () => {}, observeThread: () => {} },
     handleCodexMessageBody: async () => {},
     publishHostStatus: async (options: { refresh?: boolean }) => {

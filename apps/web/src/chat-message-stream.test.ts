@@ -80,6 +80,13 @@ describe("assistant stream display", () => {
       .toBe("插队任务已完成，正在继续原任务…");
   });
 
+  it("distinguishes restoring an inner priority task from restoring the original task", () => {
+    const messages: Message[] = [{ id: "assistant:turn-c:stage:priority-resume", role: "assistant", text: "插队任务已完成，正在恢复上一层任务…" }];
+    expect(codexTransitionHint(messages, "turn-c", "zh-CN")).toBe("插队任务已完成，正在恢复上一层任务…");
+    expect(codexTransitionHint(messages, "turn-c", "en")).toBe("Priority task completed. Resuming the previous task…");
+    expect(codexTransitionHint(messages, "resumed-turn-b", "zh-CN")).toBeUndefined();
+  });
+
   it.each([
     ['X:\\项目 文件\\患者资料.docx', '患者资料.docx'],
     ['H:/git/outputs/报告.pdf', '报告.pdf'],

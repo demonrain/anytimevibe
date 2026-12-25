@@ -11,8 +11,8 @@ import { mergeContextUsage, windowTranscriptMessages } from "@anytimevibe/protoc
 // Run the actual event/sync entry points without starting Electron or a model turn.
 const source = createSourceFile("main.ts", readFileSync(path.resolve("apps/agent/src/main.ts"), "utf8"), ScriptTarget.Latest, true);
 const names = [
-  "startCodexSteeringFollowUp", "resumeCodexOriginalTask", "restoreSteeringQueueItem", "codexSteeringTransitionTurnId",
-  "requestCodexRead",
+  "startCodexSteeringFollowUp", "resumeCodexOriginalTask", "restoreSteeringQueueItem", "codexSteeringTransitionTurnId", "bindCodexSteeringTurn",
+  "requestCodexRead", "handleCommandBody", "clearTurnQueue", "enqueueTurnStart", "appendStoredUserPrompt", "startCodexTurn", "buildCodexTurnPayload",
   "handleCodexMessage", "handleCodexMessageBody", "touchAgentTask", "extractCodexThreadList", "extractCodexNextCursor",
   "threadMatchesQuery", "listCodexThreadsForSync", "mapPool", "hideCodexSubagentTask", "cleanupCodexSubagentTasks", "pruneJunkCliImports", "evictStaleNativeCliImports", "isProtectedFromCliImportCleanup",
   "refreshLocalTasks", "refreshLocalTasksImpl", "reconcileOrphanedActiveTasks", "reconcileStaleNativeCodexTurns", "isAnytimeVibeManagedTask", "isHiddenCodexSubagentTask", "retainExternalHandoff", "releaseExternalHandoff", "reserveClientOperation", "withClientOperation", "publishThread", "publishStoredTaskSnapshot", "hasActiveCodexTurn", "hasRunningCodexTurn", "busyCodingEngines", "resolveRelayTask", "recoverAfterCodexAppServerExit"
@@ -20,12 +20,14 @@ const names = [
 const declarations = source.statements.filter((node) => isFunctionDeclaration(node) && names.includes(node.name?.text || ""));
 const script = new Script(`${transpileModule(declarations.map((node) => node.getText(source)).join("\n"), {
   compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.CommonJS }
-}).outputText}\n({ handleCodexMessage, listCodexThreadsForSync, refreshLocalTasks, publishThread, publishStoredTaskSnapshot, hideCodexSubagentTask, pruneJunkCliImports, evictStaleNativeCliImports, hasActiveCodexTurn, hasRunningCodexTurn, busyCodingEngines, resolveRelayTask, recoverAfterCodexAppServerExit, reconcileOrphanedActiveTasks, reconcileStaleNativeCodexTurns, retainExternalHandoff, releaseExternalHandoff });`);
+}).outputText}\n({ startCodexTurn, handleCommandBody, handleCodexMessage, listCodexThreadsForSync, refreshLocalTasks, publishThread, publishStoredTaskSnapshot, hideCodexSubagentTask, pruneJunkCliImports, evictStaleNativeCliImports, hasActiveCodexTurn, hasRunningCodexTurn, busyCodingEngines, resolveRelayTask, recoverAfterCodexAppServerExit, reconcileOrphanedActiveTasks, reconcileStaleNativeCodexTurns, retainExternalHandoff, releaseExternalHandoff });`);
 
 function fixture() {
   const events: Array<Record<string, any>> = [];
   const commands: Array<Record<string, any>> = [];
+  const nativeRequests: Array<{ method: string; params: Record<string, any> }> = [];
   const diffCalls: string[] = [];
+  const drainCalls: string[] = [];
   const baselineCalls: string[] = [];
   const clearDiffCalls: string[] = [];
   const deltas: Array<{ threadId: string; text: string }> = [];
@@ -46,7 +48,7 @@ function fixture() {
     activeTurnByThread: new Map([["parent", "parent-turn"]]),
     lastProgressAtByThread: new Map(), turnUsageByThread: new Map(), pendingUsageByThread: new Map(),
     usageFlushTimers: new Map(), turnStartingByThread: new Set(), pendingCodexSteeringByThread: new Map(),
-    queuedCommandIds: new Set<string>(),
+    queuedCommandIds: new Set<string>(), queueSteeringInFlight: new Set<string>(),
     persistTurnQueue: async () => {}, publishTurnQueueUpdated: async () => {},
     externalHandoffCountByThread: new Map<string, number>(),
     activityItemsByThread: new Map(), activityOutputBuffers: new Map(), activityFlushTimers: new Map(),
@@ -58,17 +60,17 @@ function fixture() {
     noteThreadProgress: () => {},
     clearEngineDiffChunks: (threadId: string) => { clearDiffCalls.push(threadId); },
     captureTurnDiffBaseline: async (threadId: string) => { baselineCalls.push(threadId); },
-    handleCommandImpl: async (_command: Record<string, any>) => {},
+    handleCommandImpl: async (_command: Record<string, any>, _steeringOwner?: Record<string, any>) => {},
     preferTaskCwd: (...values: string[]) => values.find(Boolean) || "",
     codexRunInfo: async () => ({ engine: "codex" }),
     persistAndPublishRunInfo: async (threadId: string) => { events.push({ type: "turn.info", threadId }); },
-    appendLocalActivity: () => {}, appendLocalActivityStage: () => {}, activityItemLabel: () => null,
+    startLocalActivity: () => {}, appendLocalActivity: () => {}, appendLocalActivityStage: () => {}, activityItemLabel: () => null,
     queueRemoteDelta: (threadId: string, _itemId: string, text: string) => { deltas.push({ threadId, text }); },
     finishLocalActivity: () => {}, flushRemoteDeltas: async () => {},
     publishTaskDiff: async (threadId: string) => { diffCalls.push(threadId); },
     publishThread: async (threadId: string) => { events.push({ type: "thread.snapshot", threadId }); },
     deleteLocalThread: async (threadId: string) => { deletedLocalThreadIds.push(threadId); },
-    scheduleDrainTurnQueue: () => {}, scheduleEngineBusyStatus: () => {}, maybeReloadCodexAppServerWhenIdle: async () => {}, handleError: () => {},
+    scheduleDrainTurnQueue: (threadId: string) => { drainCalls.push(threadId); }, scheduleEngineBusyStatus: () => {}, maybeReloadCodexAppServerWhenIdle: async () => {}, handleError: () => {},
     updateState: (patch: object) => { Object.assign(publicState, patch); },
     publish: async (event: Record<string, any>) => { events.push(event); },
     logInfo: () => {}, logWarn: () => {},
@@ -83,6 +85,7 @@ function fixture() {
     nativeTurnLastReconciledAt: 0,
     codexMessageChains: new Map<string, Promise<void>>(),
     codexMessageGeneration: 0,
+    cancelledCodexSteeringTurnIds: new Set<string>(),
     pendingCursorApprovalsByThread: new Map(), turnQueueByThread: new Map(),
     isHeadlessThreadActive: () => false, resolveActivityEngine: () => "codex",
     subagentCleanupInFlight: null,
@@ -100,6 +103,9 @@ function fixture() {
     threadHasPendingCursorApproval: () => false,
     clearThreadCursorApprovals: () => {},
     codex: { request: async (method: string, params: Record<string, any>): Promise<any> => {
+      nativeRequests.push({ method, params });
+      if (method === "thread/resume") return { thread: threads.get(params.threadId) };
+      if (method === "turn/interrupt") return {};
       if (method === "thread/read") return { thread: threads.get(params.threadId) };
       if (method === "thread/list") return { data: [...threads.values()].filter((thread) =>
         params.sourceKinds?.length ? !!thread.parentThreadId : true), nextCursor: null };
@@ -117,6 +123,8 @@ function fixture() {
     }
   });
   const functions = script.runInNewContext(context) as {
+    handleCommandBody(command: Record<string, any>, steeringOwner?: Record<string, any>): Promise<void>;
+    startCodexTurn(options: Record<string, any>): Promise<any>;
     handleCodexMessage(message: Record<string, any>): Promise<void>;
     listCodexThreadsForSync(options: { limit: number; query?: string }): Promise<Array<Record<string, any>>>;
     refreshLocalTasks(limit?: number): Promise<void>;
@@ -135,8 +143,330 @@ function fixture() {
     retainExternalHandoff(threadId: string): number;
     releaseExternalHandoff(threadId: string): boolean;
   };
-  return { ...functions, context, events, deltas, threads, publicState, deletedLocalThreadIds, commands, diffCalls, baselineCalls, clearDiffCalls };
+  return { ...functions, context, events, deltas, threads, publicState, deletedLocalThreadIds, commands, nativeRequests, diffCalls, drainCalls, baselineCalls, clearDiffCalls };
 }
+
+function insertPriority(f: ReturnType<typeof fixture>, queueCommandId: string, turnId: string) {
+  return f.handleCommandBody({ type: "turn.queue.steer", commandId: "steer-" + queueCommandId, threadId: "parent", queueCommandId, turnId });
+}
+
+function completeTurn(f: ReturnType<typeof fixture>, id: string, status = "completed", error?: string) {
+  return f.handleCodexMessage({ method: "turn/completed", params: { threadId: "parent", turn: { id, status, ...(error ? { error: { message: error } } : {}) } } });
+}
+
+describe("nested Codex priority tasks", () => {
+  it("runs A → B → C → B → A and publishes completion only after A finishes", async () => {
+    const f = fixture();
+    await f.context.taskStore.upsert({ threadId: "parent", engine: "codex", providerSessionId: "parent", title: "A", cwd: "", status: "active", createdAt: 1, updatedAt: 1,
+      messages: [{ id: "a", role: "user", text: "Build A" }], permissionMode: "full-access", model: "model-a", reasoningEffort: "high", fast: false });
+    f.context.turnQueueByThread.set("parent", [
+      { commandId: "b", prompt: "Build B", permissionMode: "ask-for-approval", model: "model-b", reasoningEffort: "low", fast: true },
+      { commandId: "c", prompt: "Build C" }
+    ]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    Object.assign(f.context.taskStore.get("parent")!, { permissionMode: "ask-for-approval", model: "model-b", reasoningEffort: "low", fast: true });
+    await insertPriority(f, "c", "next-1");
+    await completeTurn(f, "next-1", "interrupted");
+    await completeTurn(f, "next-2");
+    expect(f.commands[2]).toMatchObject({ type: "turn.start", prompt: expect.stringContaining("Build B"), permissionMode: "ask-for-approval", model: "model-b", reasoningEffort: "low", fast: true });
+    expect(f.commands[2]!.prompt).not.toContain("Build A");
+    await completeTurn(f, "next-3");
+    expect(f.commands[3]).toMatchObject({ type: "turn.start", prompt: expect.stringContaining("Build A"), permissionMode: "full-access", model: "model-a", reasoningEffort: "high", fast: false });
+    expect(f.events.filter((event) => event.type === "turn.completed" || event.type === "error")).toEqual([]);
+    expect(f.diffCalls).toEqual([]);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(true);
+    await completeTurn(f, "next-4");
+    expect(f.commands).toHaveLength(4);
+    expect(f.events.filter((event) => event.type === "turn.completed")).toEqual([expect.objectContaining({ turnId: "next-4", status: "completed" })]);
+    expect(f.diffCalls).toEqual(["parent"]);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+  });
+
+  it("can interrupt a resumed original task again without resuming an already finished priority task", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "Build B" }, { commandId: "c", prompt: "Build C" }]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    await completeTurn(f, "next-1");
+    await insertPriority(f, "c", "next-2");
+    await completeTurn(f, "next-2", "interrupted");
+    await completeTurn(f, "next-3");
+    await completeTurn(f, "next-4");
+    expect(f.commands).toHaveLength(4);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.events.filter((event) => event.type === "turn.completed")).toHaveLength(1);
+  });
+
+  it("reserves the thread before persistence so simultaneous insertions cannot consume two queue items", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B" }, { commandId: "c", prompt: "C" }]);
+    let persisted!: () => void;
+    f.context.persistTurnQueue = () => new Promise<void>((resolve) => { persisted = resolve; });
+    const first = insertPriority(f, "b", "parent-turn");
+    const second = insertPriority(f, "c", "parent-turn");
+    await expect(second).rejects.toThrow(/切换/);
+    persisted();
+    await first;
+    expect(f.context.turnQueueByThread.get("parent")).toEqual([{ commandId: "c", prompt: "C" }]);
+    expect(f.nativeRequests.filter((request) => request.method === "turn/interrupt")).toHaveLength(1);
+  });
+
+  it("restores the parent recovery chain if requesting a nested interrupt fails", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B" }, { commandId: "c", prompt: "C" }]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    const nativeRequest = f.context.codex.request;
+    f.context.codex.request = async (method, params) => {
+      if (method === "turn/interrupt") throw new Error("interrupt rejected");
+      return nativeRequest(method, params);
+    };
+    await expect(insertPriority(f, "c", "next-1")).rejects.toThrow("interrupt rejected");
+    await completeTurn(f, "next-1");
+    await completeTurn(f, "next-2");
+    expect(f.commands).toHaveLength(2);
+    expect(f.context.turnQueueByThread.get("parent")).toEqual([{ commandId: "c", prompt: "C" }]);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+  });
+
+  it("stops the entire nested recovery chain and waiting queue", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B" }, { commandId: "c", prompt: "C" }, { commandId: "d", prompt: "D" }]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    await insertPriority(f, "c", "next-1");
+    await completeTurn(f, "next-1", "interrupted");
+    await f.handleCommandBody({ type: "turn.interrupt", commandId: "stop", threadId: "parent", turnId: "next-2" });
+    await completeTurn(f, "next-2", "interrupted");
+    expect(f.commands).toHaveLength(2);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.context.turnQueueByThread.has("parent")).toBe(false);
+  });
+
+  it("does not start priority work or resume suspended work after a real failure", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", { phase: "interrupting", interruptedTurnId: "parent-turn", queued: { commandId: "b", prompt: "B" } });
+    await completeTurn(f, "parent-turn", "failed", "authentication failed");
+    expect(f.commands).toEqual([]);
+    expect(f.context.turnQueueByThread.get("parent")).toEqual([{ commandId: "b", prompt: "B" }]);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "error", message: expect.stringContaining("authentication failed") }));
+    expect(f.drainCalls).toEqual([]);
+  });
+
+  it("does not restore a consumed priority item after Stop cancels an in-flight request", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B" }]);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    f.context.ensureCodex = () => gate;
+    const insertion = insertPriority(f, "b", "parent-turn");
+    await new Promise((resolve) => setImmediate(resolve));
+    f.context.pendingCodexSteeringByThread.delete("parent");
+    f.context.activeTurnByThread.delete("parent");
+    release();
+    await insertion;
+    expect(f.context.turnQueueByThread.has("parent")).toBe(false);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.nativeRequests).toEqual([]);
+  });
+
+  it("retains every outer task across three nested insertions", async () => {
+    const f = fixture();
+    await f.context.taskStore.upsert({ threadId: "parent", engine: "codex", providerSessionId: "parent", title: "A", cwd: "", status: "active", createdAt: 1, updatedAt: 1, messages: [{ id: "a", role: "user", text: "Build A" }] });
+    f.context.turnQueueByThread.set("parent", [
+      { commandId: "b", prompt: "Build B" }, { commandId: "c", prompt: "Build C" }, { commandId: "d", prompt: "Build D" }
+    ]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    await insertPriority(f, "c", "next-1");
+    await completeTurn(f, "next-1", "interrupted");
+    await insertPriority(f, "d", "next-2");
+    await completeTurn(f, "next-2", "interrupted");
+    await completeTurn(f, "next-3");
+    expect(f.commands[3]!.prompt).toContain("Build C");
+    await completeTurn(f, "next-4");
+    expect(f.commands[4]!.prompt).toContain("Build B");
+    await completeTurn(f, "next-5");
+    expect(f.commands[5]!.prompt).toContain("Build A");
+    await completeTurn(f, "next-6");
+    expect(f.commands).toHaveLength(6);
+    expect(f.events.filter((event) => event.type === "turn.completed")).toHaveLength(1);
+  });
+
+  it("restores the native active request instead of a stale imported transcript", async () => {
+    const f = fixture();
+    f.threads.set("parent", { ...f.threads.get("parent"), turns: [{ id: "parent-turn", status: "inProgress", items: [{ id: "native-user", type: "userMessage", content: [{ type: "text", text: "Actual desktop request" }] }] }] });
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B" }]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    await completeTurn(f, "next-1");
+    expect(f.commands[1]!.prompt).toContain("Actual desktop request");
+  });
+
+  it("restores only unstarted nested work after an app-server crash", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B" }, { commandId: "c", prompt: "C" }]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    await insertPriority(f, "c", "next-1");
+    await f.recoverAfterCodexAppServerExit("pipe closed");
+    expect(f.context.turnQueueByThread.get("parent")).toEqual([{ commandId: "c", prompt: "C" }]);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.commands).toHaveLength(1);
+    expect(f.drainCalls).toEqual([]);
+  });
+
+  it("keeps an unstarted nested item queued when its launch fails, without replaying its parent", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B" }, { commandId: "c", prompt: "C" }]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    await insertPriority(f, "c", "next-1");
+    f.context.handleCommandImpl = async () => { throw new Error("nested launch rejected"); };
+    await completeTurn(f, "next-1", "interrupted");
+    expect(f.context.turnQueueByThread.get("parent")).toEqual([{ commandId: "c", prompt: "C" }]);
+    expect(f.commands).toHaveLength(1);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "turn.completed", status: "failed" }));
+  });
+
+  it("does not resume B or A after C actually fails", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B" }, { commandId: "c", prompt: "C" }]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    await insertPriority(f, "c", "next-1");
+    await completeTurn(f, "next-1", "interrupted");
+    await completeTurn(f, "next-2", "failed", "request rejected");
+    expect(f.commands).toHaveLength(2);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.context.turnQueueByThread.has("parent")).toBe(false);
+    expect(f.events).toContainEqual(expect.objectContaining({ type: "error", message: expect.stringContaining("request rejected") }));
+  });
+
+  it("does not issue a late interrupt if the original turn completes during the resume RPC", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B" }]);
+    const nativeRequest = f.context.codex.request;
+    f.context.codex.request = async (method, params) => {
+      if (method === "thread/resume") await completeTurn(f, "parent-turn");
+      return nativeRequest(method, params);
+    };
+    await insertPriority(f, "b", "parent-turn");
+    expect(f.commands).toHaveLength(1);
+    expect(f.nativeRequests.filter((request) => request.method === "turn/interrupt")).toEqual([]);
+  });
+
+  it("does not start a cancelled internal recovery command", async () => {
+    const f = fixture();
+    f.context.isThreadTurnBusy = () => true;
+    await f.handleCommandBody({ type: "turn.start", commandId: "resume", threadId: "parent", prompt: "Continue" }, { phase: "resumingStarting" });
+    expect(f.context.turnQueueByThread.has("parent")).toBe(false);
+    expect(f.nativeRequests).toEqual([]);
+  });
+
+  it("interrupts a late-starting native turn after Stop, ignoring its queued started notification", async () => {
+    const f = fixture();
+    f.context.activeTurnByThread.clear();
+    let cancelled = false;
+    f.context.codex.request = async (method, params) => {
+      f.nativeRequests.push({ method, params });
+      if (method === "turn/start") {
+        // In reality a native started notification can arrive before the RPC reply.
+        cancelled = true;
+        f.context.activeNativeCodexTurns.set("parent", "late-turn");
+        return { turn: { id: "late-turn" } };
+      }
+      if (method === "turn/interrupt") return {};
+      throw new Error("Unexpected RPC " + method);
+    };
+    const result = await f.startCodexTurn({ threadId: "parent", commandId: "resume", prompt: "Continue", isCancelled: () => cancelled });
+    expect(result).toBeNull();
+    expect(f.nativeRequests).toContainEqual({ method: "turn/interrupt", params: { threadId: "parent", turnId: "late-turn" } });
+    await f.handleCodexMessage({ method: "turn/started", params: { threadId: "parent", turn: { id: "late-turn" } } });
+    expect(f.context.activeTurnByThread.has("parent")).toBe(false);
+    expect(f.context.activeNativeCodexTurns.has("parent")).toBe(false);
+  });
+
+  it.each(["priority start", "nested resume"])("accepts another insertion as soon as the frontend sees the %s", async (phase) => {
+    const f = fixture();
+    const original = { phase: "priority", interruptedTurnId: "a-turn", priorityTurnId: "b-turn", queued: { commandId: "b", prompt: "Build B" } };
+    f.context.pendingCodexSteeringByThread.set("parent", phase === "priority start"
+      ? { phase: "interrupting", interruptedTurnId: "parent-turn", queued: { commandId: "b", prompt: "Build B" } }
+      : { phase: "priority", interruptedTurnId: "b-turn", priorityTurnId: "parent-turn", queued: { commandId: "c", prompt: "Build C" }, parent: original, interruptedTask: { prompt: "Build B" } });
+    f.context.turnQueueByThread.set("parent", [{ commandId: "d", prompt: "Build D" }]);
+    f.context.handleCommandImpl = (command, owner) => f.handleCommandBody(command, owner);
+    const nativeRequest = f.context.codex.request;
+    f.context.codex.request = async (method, params) => method === "turn/start" ? { turn: { id: "new-turn" } } : nativeRequest(method, params);
+    f.context.publish = async (event) => {
+      f.events.push(event);
+      if (event.type === "turn.started") await insertPriority(f, "d", event.turnId);
+    };
+    await completeTurn(f, "parent-turn", phase === "priority start" ? "interrupted" : "completed");
+    expect(f.context.pendingCodexSteeringByThread.get("parent")).toMatchObject({ phase: "interrupting", interruptedTurnId: "new-turn", queued: { commandId: "d" } });
+    expect(f.context.turnQueueByThread.has("parent")).toBe(false);
+    expect(f.events.filter((event) => event.type === "error")).toEqual([]);
+  });
+
+  it("does not requeue an accepted priority turn when publishing its started event fails", async () => {
+    const f = fixture();
+    f.context.pendingCodexSteeringByThread.set("parent", { phase: "interrupting", interruptedTurnId: "parent-turn", queued: { commandId: "b", prompt: "B" } });
+    f.context.handleCommandImpl = (command, owner) => f.handleCommandBody(command, owner);
+    const nativeRequest = f.context.codex.request;
+    f.context.codex.request = async (method, params) => method === "turn/start" ? { turn: { id: "accepted-turn" } } : nativeRequest(method, params);
+    f.context.publish = async (event) => {
+      if (event.type === "turn.started") throw new Error("relay unavailable");
+      f.events.push(event);
+    };
+    await completeTurn(f, "parent-turn", "interrupted");
+    expect(f.context.turnQueueByThread.has("parent")).toBe(false);
+    expect(f.context.activeTurnByThread.get("parent")).toBe("accepted-turn");
+    expect(f.context.pendingCodexSteeringByThread.get("parent")).toMatchObject({ phase: "priority", priorityTurnId: "accepted-turn" });
+  });
+
+  it("captures the native model for an imported task without stored model settings", async () => {
+    const f = fixture();
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B", model: "priority-model" }]);
+    const nativeRequest = f.context.codex.request;
+    f.context.codex.request = async (method, params) => method === "thread/resume"
+      ? { thread: f.threads.get("parent"), model: "native-model", reasoningEffort: "high" } : nativeRequest(method, params);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    await completeTurn(f, "next-1");
+    expect(f.commands[1]).toMatchObject({ model: "native-model", reasoningEffort: "high", fast: false });
+  });
+
+  it("does not inherit stale run-info effort when the suspended task selected a different model", async () => {
+    const f = fixture();
+    await f.context.taskStore.upsert({ threadId: "parent", engine: "codex", providerSessionId: "parent", title: "A", cwd: "", status: "active", createdAt: 1, updatedAt: 1,
+      model: "model-a", messages: [{ id: "a", role: "user", text: "Build A" }], runInfo: { engine: "codex", model: "old-model", reasoningEffort: "high", fast: true } });
+    f.context.turnQueueByThread.set("parent", [{ commandId: "b", prompt: "B", model: "model-b", reasoningEffort: "low", fast: true }]);
+    await insertPriority(f, "b", "parent-turn");
+    await completeTurn(f, "parent-turn", "interrupted");
+    Object.assign(f.context.taskStore.get("parent")!, { model: "model-b", reasoningEffort: "low", fast: true });
+    await completeTurn(f, "next-1");
+    expect(f.commands[1]).toMatchObject({ model: "model-a", fast: false });
+    expect(f.commands[1]).not.toHaveProperty("reasoningEffort");
+    expect(f.context.taskStore.get("parent")?.reasoningEffort).toBeUndefined();
+  });
+
+  it("does not requeue priority work that started natively before its RPC reply and then crashed", async () => {
+    const f = fixture();
+    f.context.activeTurnByThread.clear();
+    f.context.pendingCodexSteeringByThread.set("parent", { phase: "priorityStarting", interruptedTurnId: "parent-turn", queued: { commandId: "b", prompt: "B" } });
+    let release!: () => void;
+    f.context.codexMessageChains.set("parent", new Promise<void>((resolve) => { release = resolve; }));
+    const started = f.handleCodexMessage({ method: "turn/started", params: { threadId: "parent", turn: { id: "native-started-turn" } } });
+    await f.recoverAfterCodexAppServerExit("pipe closed");
+    release();
+    await started;
+    expect(f.context.turnQueueByThread.has("parent")).toBe(false);
+    expect(f.context.pendingCodexSteeringByThread.has("parent")).toBe(false);
+    expect(f.context.activeTurnByThread.has("parent")).toBe(false);
+  });
+});
 
 describe("Codex priority task transitions", () => {
   it("switches to a priority turn without reporting the intentional interruption as task completion", async () => {
