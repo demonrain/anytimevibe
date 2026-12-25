@@ -3,6 +3,7 @@ import path from "node:path";
 import { Script } from "node:vm";
 import { createSourceFile, isFunctionDeclaration, ModuleKind, ScriptTarget, transpileModule } from "typescript";
 import { describe, expect, it } from "vitest";
+import { boundedUpdateFeed } from "../client-update-provider";
 
 const source = createSourceFile("main.ts", readFileSync(path.resolve("apps/agent/src/main.ts"), "utf8"), ScriptTarget.Latest, true);
 function productionFunction(name: string, context: object) {
@@ -20,15 +21,15 @@ function updaterFixture() {
     publicState: state, config: { relayUrl: "https://relay.test" }, agentAppVersion: () => "1.0.0",
     registerUpdateListeners: () => {}, applyLocalProxyToElectronSessions: async () => {},
     refreshAgentUpdateNetwork: async () => ({ updateFeedUrl: "https://updates.test" }),
-    resolveUpdateSources: () => [{ url: "https://updates.test" }],
+    resolveUpdateSources: () => [{ url: "https://updates.test", mode: "auto", kind: "direct" }], boundedUpdateFeed,
     updateState: (patch: object) => Object.assign(state, patch),
     pendingDownloadedVersion: null, pendingDownloadedUpdateFile: null,
     autoUpdater: { setFeedURL: () => {},
       checkForUpdates: async () => { effects.push("check"); return { isUpdateAvailable: true, updateInfo: { version: "1.1.0" } }; },
       downloadUpdate: async () => { effects.push("download"); return ["C:/updates/setup.exe"]; }
-    }, logWarn: () => {}
+    }, logWarn: () => {}, redactEngineUpdateOutput: (value: string) => value
   };
-  return { effects, state, check: productionFunction("checkForAgentUpdate", context) as (options?: { download?: boolean }) => Promise<void> };
+  return { effects, state, context, check: productionFunction("checkForAgentUpdate", context) as (options?: { download?: boolean }) => Promise<void> };
 }
 
 describe("automatic checks integration", () => {
@@ -99,5 +100,31 @@ describe("automatic checks integration", () => {
     await Promise.all([f.check({ download: false }), f.check()]);
     expect(f.effects.filter((item) => item === "download")).toHaveLength(1);
     expect(f.state.update.status).toBe("ready");
+  });
+  it("reports an empty updater result and releases the check so the user can retry", async () => {
+    const f = updaterFixture();
+    f.context.autoUpdater.checkForUpdates = async () => null as never;
+    await expect(f.check({ download: false })).rejects.toThrow();
+    expect(f.state.update.status).toBe("error");
+    expect(f.context.updateCheckInFlight).toBeNull();
+    f.context.autoUpdater.checkForUpdates = async () => ({ isUpdateAvailable: true, updateInfo: { version: "1.1.0" } });
+    await f.check({ download: false });
+    expect(f.state.update.status).toBe("available");
+  });
+  it("does not stay checking when the server returns blank update sources", async () => {
+    const f = updaterFixture();
+    f.context.refreshAgentUpdateNetwork = async () => ({ updateFeedUrl: "   " });
+    f.context.resolveUpdateSources = () => [];
+    await f.check({ download: false }).catch(() => {});
+    expect(f.state.update.status).toBe("error");
+    expect(f.context.updateCheckInFlight).toBeNull();
+  });
+  it("does not treat an update-config failure as an artifact-source failure and fetch it twice", async () => {
+    const f = updaterFixture();
+    let requests = 0;
+    f.context.refreshAgentUpdateNetwork = async () => { requests++; throw new Error("config offline"); };
+    await expect(f.check({ download: false })).rejects.toThrow();
+    expect(requests).toBe(1);
+    expect(f.state.update.status).toBe("error");
   });
 });

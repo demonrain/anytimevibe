@@ -106,6 +106,7 @@ import { fetchAgentUpdateConfig, type AgentUpdateConfig } from "./cli/update-con
 import { buildEngineMaintenanceNetworkEnv, configureEngineUpdateNetwork, createEngineUpdateOutputRedactor, npmUpdateRegistryCandidates, redactEngineUpdateOutput } from "./cli/update-network";
 import { ClientUpdateController, isClientUpdateBusy, type ClientUpdateIntent } from "./client-update";
 import { prepareSilentClientUpdate } from "./client-update-installer";
+import { boundedUpdateFeed } from "./client-update-provider";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_RELAY_URL = "https://vibe.demonrain.top";
@@ -9984,19 +9985,19 @@ async function checkForAgentUpdate(options: { download?: boolean } = {}): Promis
     if (!config.relayUrl || installingUpdate) return;
     registerUpdateListeners();
     const localVersion = agentAppVersion();
-    const runCheck = async (mode: "auto" | "direct", viaRelay = true) => {
-      await applyLocalProxyToElectronSessions(mode);
-      const remoteConfig = await refreshAgentUpdateNetwork(true);
-      if (!remoteConfig.updateFeedUrl && !remoteConfig.updateDirectUrl) {
-        updateState({ update: { status: "idle", message: `服务端未配置更新源（本地 v${localVersion}）` } });
-        return null;
-      }
-      const sources = resolveUpdateSources(remoteConfig, config.relayUrl,
-        typeof remoteConfig.engineUpdateBaseUrl === "string" && remoteConfig.engineUpdateBaseUrl.length > 0);
-      const source = viaRelay ? sources[sources.length - 1] : sources[0];
-      const feedUrl = source?.url || "";
-      if (!feedUrl) return null;
-      autoUpdater.setFeedURL({ provider: "generic", url: feedUrl });
+    updateState({ update: { status: "checking", message: `正在获取更新配置…（当前 v${localVersion}）` } });
+    // Configuration has its own abortable deadline. Fetch once: switching artifact
+    // sources must not repeat the same failed config request or change its routes.
+    const remoteConfig = await refreshAgentUpdateNetwork(true);
+    const sources = resolveUpdateSources(remoteConfig, config.relayUrl,
+      typeof remoteConfig.engineUpdateBaseUrl === "string" && remoteConfig.engineUpdateBaseUrl.length > 0);
+    if (!sources.length) throw new Error(`服务端未配置有效更新源（本地 v${localVersion}）`);
+    const runCheck = async (source: (typeof sources)[number]) => {
+      await applyLocalProxyToElectronSessions(source.mode);
+      updateState({ update: { status: "checking", message: source.kind === "relay"
+        ? `正在通过中转源检查更新…（当前 v${localVersion}）`
+        : `正在检查更新…（当前 v${localVersion}，超时后自动尝试备用源）` } });
+      autoUpdater.setFeedURL(boundedUpdateFeed(source.url));
       autoUpdater.requestHeaders = { "Cache-Control": "no-cache", Pragma: "no-cache" };
       autoUpdater.autoDownload = false;
       autoUpdater.autoInstallOnAppQuit = false;
@@ -10004,24 +10005,27 @@ async function checkForAgentUpdate(options: { download?: boolean } = {}): Promis
       // Differential downloads can inspect a stale/missing local package and
       // surface ENOENT for resources\\app.asar, so always fetch the full package.
       autoUpdater.disableDifferentialDownload = true;
-      return autoUpdater.checkForUpdates();
+      const checked = await autoUpdater.checkForUpdates();
+      if (!checked?.updateInfo || !String(checked.updateInfo.version || "").trim()) {
+        throw new Error("更新源未返回有效版本信息，请稍后重试。");
+      }
+      return checked;
     };
 
-    updateState({ update: { status: "checking", message: `正在检查更新…（当前 v${localVersion}）` } });
-    let result;
-    try {
-      result = await runCheck("auto", false);
-    } catch (error) {
-      logWarn("更新连接失败，改为直连中转重试", redactEngineUpdateOutput(error instanceof Error ? error.message : String(error)));
-      result = await runCheck("direct", true);
+    let result: Awaited<ReturnType<typeof runCheck>> | undefined;
+    let sourceIndex = 0;
+    for (; sourceIndex < sources.length; sourceIndex++) {
+      try {
+        result = await runCheck(sources[sourceIndex]!);
+        break;
+      } catch (error) {
+        if (sourceIndex + 1 >= sources.length) throw error;
+        logWarn("更新检查失败，切换备用源", redactEngineUpdateOutput(error instanceof Error ? error.message : String(error)));
+      }
     }
-    if (!result?.updateInfo) return;
+    if (!result) throw new Error("未能完成更新检查，请稍后重试。");
 
     const remoteVersion = String(result.updateInfo.version || "").trim();
-    if (!remoteVersion) {
-      updateState({ update: { status: "error", message: `更新源未返回有效版本号（本地 v${localVersion}）` } });
-      return;
-    }
     if (!result.isUpdateAvailable) {
       const comparison = compareSemverLike(remoteVersion, agentAppVersion());
       if (comparison > 0) {
@@ -10088,10 +10092,12 @@ async function checkForAgentUpdate(options: { download?: boolean } = {}): Promis
       } });
     } catch (error) {
       if (installingUpdate) return;
+      const fallbackSource = sources[sourceIndex + 1];
+      if (!fallbackSource) throw error;
       logWarn("GitHub update download failed; trying the server relay", redactEngineUpdateOutput(error instanceof Error ? error.message : String(error)));
       await clearPendingUpdaterCache("primary update source download failed");
-      const fallback = await runCheck("direct", true);
-      if (!fallback?.updateInfo || !fallback.isUpdateAvailable) throw error;
+      const fallback = await runCheck(fallbackSource);
+      if (!fallback.isUpdateAvailable) throw error;
       const fallbackVersion = String(fallback.updateInfo.version || remoteVersion).trim();
       autoUpdater.disableDifferentialDownload = true;
       rememberDownloadedFile(await autoUpdater.downloadUpdate(), fallbackVersion);
@@ -10101,7 +10107,8 @@ async function checkForAgentUpdate(options: { download?: boolean } = {}): Promis
       } });
     }
   })().catch((error) => {
-    updateState({ update: { status: "error", message: error instanceof Error ? error.message : String(error) } });
+    const detail = redactEngineUpdateOutput(error instanceof Error ? error.message : String(error));
+    updateState({ update: { status: "error", message: `更新失败，可点击「检查更新」重试：${detail}` } });
     throw error;
   }).finally(() => {
     updateCheckInFlight = null;
