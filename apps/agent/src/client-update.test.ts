@@ -119,6 +119,42 @@ describe("remote client update control", () => {
     expect(fixture({ intent, version: "0.5.23" }).controller.state.status).toBe("error");
   });
 
+  it("clears an unfinished request left by an older client instead of reporting a check that is not running", async () => {
+    const intent: ClientUpdateIntent = { commandId: id, beforeVersion: "0.5.42", phase: "requested" };
+    const f = fixture({ intent, version: "0.5.45" });
+
+    await f.controller.tick();
+
+    expect(f.controller.state).toMatchObject({ status: "idle", currentVersion: "0.5.45", installWhenIdle: false });
+    expect(f.controller.state.message).toBeTruthy();
+    expect(f.saved()).toBeUndefined();
+    expect(f.checks()).toBe(0);
+    expect(f.controller.applying).toBe(false);
+    expect(f.launches()).toBe(0);
+  });
+
+  it("allows a fresh upgrade after restarting with an unfinished request at the same version", async () => {
+    const intent: ClientUpdateIntent = { commandId: id, beforeVersion: "0.5.23", phase: "requested" };
+    const f = fixture({ intent });
+    await f.controller.tick();
+    await f.controller.execute({ commandId: "22222222-2222-4222-8222-222222222222", action: "upgrade" });
+
+    expect(f.checks()).toBe(1);
+    expect(f.saved()).toMatchObject({ commandId: "22222222-2222-4222-8222-222222222222", phase: "requested" });
+  });
+
+  it("does not revive a pre-restart install request when a cached download is reported", async () => {
+    const intent: ClientUpdateIntent = { commandId: id, beforeVersion: "0.5.23", phase: "requested" };
+    const f = fixture({ intent });
+    await f.controller.tick();
+    await f.controller.observe(ready);
+    await f.controller.tick();
+
+    expect(f.controller.state).toMatchObject({ status: "ready", installWhenIdle: false });
+    expect(f.saved()).toBeUndefined();
+    expect(f.launches()).toBe(0);
+  });
+
   it("retains the restart result through the startup background check", async () => {
     const intent: ClientUpdateIntent = { commandId: id, beforeVersion: "0.5.23", targetVersion: "0.5.24", phase: "installing" };
     const f = fixture({ intent, version: "0.5.24" });

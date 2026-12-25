@@ -76,9 +76,13 @@ export class ClientUpdateController {
   constructor(private readonly dependencies: Dependencies) {
     const saved = dependencies.intent;
     const installed = saved?.phase === "installing";
-    this.intent = installed ? undefined : saved;
+    const interrupted = saved?.phase === "requested";
+    // A pre-install request does not restore a live check/download after restart.
+    // It may even predate a manual upgrade. Release it and require a fresh user
+    // request rather than showing a phantom check or reviving an old auto-install.
+    this.intent = undefined;
     this.awaitingInstallerResult = Boolean(installed && dependencies.awaitingInstallerResult);
-    this.recoveryPending = Boolean(installed && !this.awaitingInstallerResult);
+    this.recoveryPending = Boolean(saved && !this.awaitingInstallerResult);
     this.recoveryOutcome = Boolean(installed);
     const succeeded = installed && saved.targetVersion
       && compareVersions(dependencies.currentVersion, saved.targetVersion) >= 0
@@ -87,14 +91,16 @@ export class ClientUpdateController {
     this.snapshot = {
       supported: dependencies.supported,
       currentVersion: dependencies.currentVersion,
-      status: this.awaitingInstallerResult ? "installing" : installed ? (succeeded ? "completed" : "error") : saved ? "checking" : "idle",
-      ...(saved ? { commandId: saved.commandId, version: saved.targetVersion } : {}),
+      status: this.awaitingInstallerResult ? "installing" : installed ? (succeeded ? "completed" : "error") : "idle",
+      ...(saved ? { commandId: saved.commandId } : {}),
+      ...(installed ? { version: saved.targetVersion } : {}),
       installWhenIdle: Boolean(this.intent),
       ...(installed ? { message: this.awaitingInstallerResult
         ? "客户端已启动，正在等待安装辅助进程确认运行稳定。"
         : succeeded
         ? `客户端已升级到 v${dependencies.currentVersion}，已重新启动。`
-        : dependencies.recoveryFailure || "静默升级未完成，客户端已重新启动。请检查安装权限或重试。" } : {}),
+        : dependencies.recoveryFailure || "静默升级未完成，客户端已重新启动。请检查安装权限或重试。" }
+        : interrupted ? { message: "客户端已重启，上次未完成的更新请求已取消。可重新检查更新，需要升级时请重新选择安装。" } : {}),
       updatedAt: new Date().toISOString()
     };
   }
