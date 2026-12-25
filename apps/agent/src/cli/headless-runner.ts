@@ -19,12 +19,15 @@ import { appendEngineDiffChunk, extractFileChangeDiff } from "./task-diff";
 import type { ApprovalPlan, ApprovalQuestion, BackendStreamEvent, HeadlessRunOptions, HeadlessRunResult, StreamDeltaKind } from "./types";
 import { runPiRpcTurn, interruptPiThread, isPiThreadActive } from "./pi-rpc-runner";
 import { ensureWorkspaceTrusted } from "./workspace-trust";
+import { killProcessTree } from "./exec-file-tree-kill";
 
 type ActiveRun = {
   child: ChildProcess;
   turnId: string;
   /** Set by interruptHeadlessThread; exit handler must treat as interrupted not failed. */
   interrupted: boolean;
+  /** Gemini must finish reclaiming its process tree before releasing a task. */
+  stop?: () => void;
 };
 
 const activeByThread = new Map<string, ActiveRun>();
@@ -43,6 +46,8 @@ const HEADLESS_MAX_TIMEOUT_MS = Number(
 );
 /** If Cursor emits stream-json `result` but the process never exits (MCP child hang), force-finish. */
 const CURSOR_RESULT_EXIT_GRACE_MS = Number(process.env.ANYTIMEVIBE_CURSOR_RESULT_GRACE_MS || 1_500);
+/** Gemini has finished model work at `result`, but hooks/MCP teardown can keep it alive. */
+const GEMINI_RESULT_EXIT_GRACE_MS = 1_500;
 /** No stdout at all for this long → treat as stalled (common with bad --resume / reconnect loops). */
 const CURSOR_STALL_MS = Number(process.env.ANYTIMEVIBE_CURSOR_STALL_MS || 120_000);
 
@@ -1512,7 +1517,8 @@ export async function runHeadlessTurn(
   const existing = activeByThread.get(options.threadId);
   if (existing) {
     existing.interrupted = true;
-    killChildTree(existing.child);
+    if (existing.stop) existing.stop();
+    else killChildTree(existing.child);
     activeByThread.delete(options.threadId);
   }
 
@@ -1679,6 +1685,7 @@ export async function runHeadlessTurn(
     env,
     windowsHide: true,
     windowsVerbatimArguments: useCmdShim,
+    detached: engine === "gemini" && process.platform !== "win32",
     stdio: ["pipe", "pipe", "pipe"]
   });
   try {
@@ -1711,6 +1718,7 @@ export async function runHeadlessTurn(
   try {
   result = await new Promise<HeadlessRunResult>((resolve) => {
     let settled = false;
+    let geminiResultCleanupInFlight = false;
     let resultGraceTimer: ReturnType<typeof setTimeout> | null = null;
     const startedAt = Date.now();
     const finish = (status: HeadlessRunResult["status"]) => {
@@ -1720,7 +1728,7 @@ export async function runHeadlessTurn(
       if (heartbeat) clearInterval(heartbeat);
       if (stallWatch) clearInterval(stallWatch);
       if (resultGraceTimer) clearTimeout(resultGraceTimer);
-      activeByThread.delete(options.threadId);
+      if (activeByThread.get(options.threadId) === runMeta) activeByThread.delete(options.threadId);
       void grokCompat?.cleanup().catch(() => undefined);
       const captured = String(state.sessionId || "").trim();
       let providerSessionId = "";
@@ -1771,7 +1779,7 @@ export async function runHeadlessTurn(
     // Absolute ceiling only as runaway protection (default 2h).
     const timeoutWatch = setInterval(() => {
       if (settled) return;
-      if (state.gotResult) return; // Cursor result path owns teardown
+      if (state.gotResult) return; // Terminal-result paths own bounded teardown.
       const idleMs = Date.now() - state.lastProgressAt;
       const elapsedMs = Date.now() - startedAt;
       if (idleMs >= HEADLESS_IDLE_TIMEOUT_MS) {
@@ -1805,7 +1813,7 @@ export async function runHeadlessTurn(
 
     // Periodic "still working" only when we have been idle (no stream progress).
     const heartbeat = setInterval(() => {
-      if (settled) return;
+      if (settled || state.gotResult) return;
       if (Date.now() - state.lastProgressAt < 18_000) return;
       emitDelta(
         safeOnEvent,
@@ -1839,9 +1847,34 @@ export async function runHeadlessTurn(
         }, 5_000)
       : null;
 
+    const cleanupGemini = () => {
+      if (settled || geminiResultCleanupInFlight) return;
+      geminiResultCleanupInFlight = true;
+      const exitCodeBeforeCleanup = child.exitCode;
+      const signalBeforeCleanup = child.signalCode;
+      if (!runMeta.interrupted) {
+        emitDelta(safeOnEvent, options, "stage:gemini-cleanup", "stage", "\n… Gemini CLI 已返回最终结果，正在清理退出进程…\n");
+      }
+      void killProcessTree(child).then(() => {
+        if (runMeta.interrupted || signalBeforeCleanup) {
+          finish("interrupted");
+          return;
+        }
+        if (exitCodeBeforeCleanup !== null && exitCodeBeforeCleanup !== 0 && !state.failed) {
+          emitHeadlessErrorOnce(state, safeOnEvent, options, "Gemini CLI 未正常结束（退出码 " + exitCodeBeforeCleanup + "），请查看详细输出。");
+        }
+        finish(state.failed ? "failed" : "completed");
+      }).catch((error) => {
+        emitHeadlessErrorOnce(state, safeOnEvent, options, "Gemini CLI 退出清理失败：" + String(error));
+        finish(runMeta.interrupted ? "interrupted" : "failed");
+      });
+    };
+    if (engine === "gemini") runMeta.stop = cleanupGemini;
+
     if (child.stdout) {
       child.stdout.setEncoding("utf8");
       createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
+        if (settled) return;
         const previousSession = state.sessionId;
         if (engine === "gemini") {
           state.lastProgressAt = Date.now();
@@ -1911,11 +1944,19 @@ export async function runHeadlessTurn(
             finish(state.failed ? "failed" : "completed");
           }, CURSOR_RESULT_EXIT_GRACE_MS);
         }
+        // Gemini emits a native terminal result before shutting down hooks/MCP.
+        // Never wait forever for `close`, nor release the update/engine locks
+        // while the process tree is still being reclaimed. Natural exits during
+        // the grace period retain their real exit status (including failures).
+        if (engine === "gemini" && state.gotResult && !resultGraceTimer && !settled) {
+          resultGraceTimer = setTimeout(cleanupGemini, GEMINI_RESULT_EXIT_GRACE_MS);
+        }
       });
     }
     if (child.stderr) {
       child.stderr.setEncoding("utf8");
       createInterface({ input: child.stderr, crlfDelay: Infinity }).on("line", (line) => {
+        if (settled) return;
         state.lastProgressAt = Date.now();
         if (!line.trim()) return;
         if (engine === "gemini" && geminiIssue !== "untrusted") {
@@ -1963,6 +2004,7 @@ export async function runHeadlessTurn(
       });
     }
     child.on("error", (error) => {
+      if (settled || geminiResultCleanupInFlight) return;
       if (runMeta.interrupted) {
         finish("interrupted");
         return;
@@ -1971,6 +2013,7 @@ export async function runHeadlessTurn(
       finish("failed");
     });
     child.on(engine === "gemini" ? "close" : "exit", (code, signal) => {
+      if (settled || geminiResultCleanupInFlight) return;
       // Windows taskkill often reports null signal + non-zero code — honor interrupt flag.
       if (runMeta.interrupted || signal === "SIGTERM" || signal === "SIGINT" || signal === "SIGKILL") {
         // If we already got a Cursor result and force-killed, treat as completed.
@@ -2120,7 +2163,8 @@ export function interruptHeadlessThread(threadId: string): boolean {
   const active = activeByThread.get(threadId);
   if (!active) return false;
   active.interrupted = true;
-  killChildTree(active.child);
+  if (active.stop) active.stop();
+  else killChildTree(active.child);
   // Keep map entry until exit so the exit handler can read interrupted=true.
   return true;
 }
