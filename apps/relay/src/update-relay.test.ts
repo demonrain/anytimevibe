@@ -156,6 +156,33 @@ function json(response: ServerResponse, value: unknown): void {
 }
 
 describe("npm engine transport", () => {
+  it("serves cached bounded dist-tags without fetching a full packument or admitting arbitrary packages", async () => {
+    const seen: string[] = [];
+    const origin = await upstream((request, response) => {
+      seen.push(request.url!);
+      if (request.url === "/-/package/@openai/codex/dist-tags") json(response, { latest: "1.2.3", next: "1.3.0" });
+      else { response.writeHead(500); response.end(); }
+    });
+    const app = await relay({ npmRegistryOrigin: origin });
+    const url = "/api/agent/npm/-/package/@openai/codex/dist-tags";
+    const first = await app.inject({ url });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toEqual({ latest: "1.2.3", next: "1.3.0" });
+    const second = await app.inject({ url });
+    expect(second.headers["x-anytimevibe-cache"]).toBe("HIT");
+    expect((await app.inject({ url: "/api/agent/npm/-/package/unapproved-package/dist-tags" })).statusCode).toBe(403);
+    expect(seen).toEqual(["/-/package/@openai/codex/dist-tags"]);
+  });
+
+  it("rejects malformed or oversized lightweight version metadata", async () => {
+    let payload: unknown = { latest: { version: "1.0.0" } };
+    const origin = await upstream((_request, response) => json(response, payload));
+    const app = await relay({ npmRegistryOrigin: origin });
+    const url = "/api/agent/npm/-/package/@openai/codex/dist-tags";
+    expect((await app.inject({ url })).statusCode).toBe(502);
+    payload = { latest: "1.0.0", padding: "x".repeat(70_000) };
+    expect((await app.inject({ url })).statusCode).toBe(502);
+  });
   it("lets real npm install a scoped engine and its native dependency entirely from the transfer registry", async () => {
     const fixture = await fs.mkdtemp(path.join(os.tmpdir(), "av-npm-consumer-")); directories.push(fixture);
     const packages = new Map<string, { bytes: Buffer; integrity: string }>();

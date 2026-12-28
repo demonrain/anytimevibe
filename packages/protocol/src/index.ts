@@ -8,7 +8,7 @@ export const PROTOCOL_VERSION = 1 as const;
  * Desktop agent has its own version (host.status.agentVersion); web no longer hard-requires equality.
  * Soft update prompts use the latest GitHub client release from the relay health endpoint.
  */
-export const PRODUCT_VERSION = "0.5.46";
+export const PRODUCT_VERSION = "0.5.47";
 /**
  * @deprecated Not a hard gate. Kept for older clients; web uses health.latestClientVersion instead.
  */
@@ -122,6 +122,12 @@ export const cliEngineInfoSchema = z.object({
   latestVersion: z.string().optional(),
   /** True only when latestVersion is strictly newer than the local version. */
   updateAvailable: z.boolean().optional(),
+  /** Last metadata-only check; a failure must not turn a cached version into a fresh result. */
+  versionCheck: z.object({
+    status: z.enum(["ok", "error"]),
+    attemptedAt: z.number().finite().nonnegative(),
+    checkedAt: z.number().finite().nonnegative().optional()
+  }).optional(),
   /** Actual local installation, not a blanket promise based on the engine name. */
   uninstall: z.object({
     supported: z.boolean(),

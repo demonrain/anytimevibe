@@ -15,6 +15,64 @@ async function middle(handler: RequestListener): Promise<string> {
 }
 
 describe("engine update checks over the transfer service", () => {
+  it("requests lightweight dist-tags, never the full package document, and preserves Claude channel selection", async () => {
+    const seen: string[] = [];
+    const url = await middle((request, response) => {
+      seen.push(request.url!);
+      if (request.url?.includes("/-/package/")) response.end(JSON.stringify({ latest: "1.0.0", next: "2.0.0" }));
+      else { response.writeHead(500); response.end(); }
+    });
+    configureEngineUpdateNetwork({ relayUrl: url });
+    const result = await enrichEnginesWithLatestVersions([
+      { engine: "codex", ready: true, version: "0.1.0" },
+      { engine: "claude", ready: true, version: "1.5.0" }
+    ]);
+    expect(result.map((item) => item.latestVersion)).toEqual(["1.0.0", "2.0.0"]);
+    expect(seen.sort()).toEqual(["/api/agent/npm/-/package/@anthropic-ai/claude-code/dist-tags", "/api/agent/npm/-/package/@openai/codex/dist-tags"]);
+    expect(result[0]).toMatchObject({ versionCheck: { status: "ok", checkedAt: expect.any(Number), attemptedAt: expect.any(Number) } });
+  });
+
+  it("supports an older relay using single-version metadata without downloading full packuments", async () => {
+    const seen: string[] = [];
+    const url = await middle((request, response) => {
+      seen.push(request.url!);
+      if (request.url === "/api/agent/npm/@openai/codex/latest") response.end(JSON.stringify({ version: "1.2.0" }));
+      else { response.writeHead(404); response.end(); }
+    });
+    configureEngineUpdateNetwork({ relayUrl: url });
+    const [result] = await enrichEnginesWithLatestVersions([{ engine: "codex", ready: true, version: "1.0.0" }]);
+    expect(result?.latestVersion).toBe("1.2.0");
+    expect(seen).toEqual(["/api/agent/npm/-/package/@openai/codex/dist-tags", "/api/agent/npm/@openai/codex/latest"]);
+  });
+
+  it("retains known updates and marks offline checks as failed instead of up to date", async () => {
+    const url = await middle((_request, response) => { response.writeHead(503); response.end(); });
+    configureEngineUpdateNetwork({ relayUrl: url });
+    const [result] = await enrichEnginesWithLatestVersions([{
+      engine: "codex", ready: true, version: "1.0.0", latestVersion: "1.1.0", updateAvailable: true,
+      versionCheck: { status: "ok", checkedAt: 1000, attemptedAt: 1000 }
+    }]);
+    expect(result).toMatchObject({ latestVersion: "1.1.0", updateAvailable: true,
+      versionCheck: { status: "error", checkedAt: 1000, attemptedAt: expect.any(Number) } });
+  });
+
+  it("rejects oversized or malformed version responses rather than reporting a successful check", async () => {
+    let body = JSON.stringify({ latest: "not-a-version" });
+    const url = await middle((_request, response) => response.end(body));
+    configureEngineUpdateNetwork({ relayUrl: url });
+    const check = async () => (await enrichEnginesWithLatestVersions([{ engine: "codex", ready: true, version: "1.0.0" }], { force: true }))[0];
+    expect(await check()).toMatchObject({ versionCheck: { status: "error" } });
+    body = JSON.stringify({ latest: "2.0.0", padding: "x".repeat(70_000) });
+    expect(await check()).toMatchObject({ versionCheck: { status: "error" } });
+  });
+
+  it("keeps stable Claude installs on latest rather than switching everyone to next", async () => {
+    const url = await middle((_request, response) => response.end(JSON.stringify({ latest: "1.0.0", next: "2.0.0" })));
+    configureEngineUpdateNetwork({ relayUrl: url });
+    const [result] = await enrichEnginesWithLatestVersions([{ engine: "claude", ready: true, version: "0.9.0" }]);
+    expect(result?.latestVersion).toBe("1.0.0");
+  });
+
   it("checks Cursor and GitHub metadata through the configured middle without a local proxy", async () => {
     const seen: string[] = [];
     const url = await middle((request, response) => {
@@ -35,8 +93,8 @@ describe("engine update checks over the transfer service", () => {
   });
 
   it("does not reuse a version cache from a different relay", async () => {
-    const first = await middle((_request, response) => { response.end(JSON.stringify({ "dist-tags": { latest: "1.0.0" } })); });
-    const second = await middle((_request, response) => { response.end(JSON.stringify({ "dist-tags": { latest: "2.0.0" } })); });
+    const first = await middle((_request, response) => { response.end(JSON.stringify({ latest: "1.0.0" })); });
+    const second = await middle((_request, response) => { response.end(JSON.stringify({ latest: "2.0.0" })); });
     configureEngineUpdateNetwork({ relayUrl: first });
     expect((await enrichEnginesWithLatestVersions([{ engine: "codex", ready: true, version: "0.1.0" }]))[0]?.latestVersion).toBe("1.0.0");
     configureEngineUpdateNetwork({ relayUrl: second });

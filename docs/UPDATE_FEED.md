@@ -7,7 +7,7 @@
 ## 1. 工作原理
 
 ```text
-Agent 启动 / 每 6 小时 / 用户点击「检查更新」
+Agent 启动 / 每 15 分钟唤醒调度（成功检查间隔 24 小时）/ 用户点击「检查更新」
         │
         ▼
 GET {中继地址}/api/agent/config
@@ -27,6 +27,7 @@ electron-updater 访问 updateFeedUrl
 GET /api/agent/engine/cursor/install?win32=true
 GET /api/agent/engine/antigravity/releases/latest
 GET /api/agent/npm/@scope/package
+GET /api/agent/npm/-/package/@scope/package/dist-tags
 GET /api/agent/npm/@scope/package/-/package-version.tgz
 ```
 
@@ -288,6 +289,14 @@ A: 等待安装会检查所有运行/待审批/排队任务和编码引擎维护
 
 **Q: `WINDOWS_CLIENT_URL` 和 `UPDATE_FEED_URL` 有何区别？**  
 A: 前者是 Web 页给用户点的「首次下载」链接；后者是已安装 Agent 自动更新的目录地址。两者可以指向同一 Release 体系，但路径语义不同（文件 vs 目录）。
+
+## 每日 CLI 版本检查（v0.5.47）
+
+- 已安装引擎分别记录成功检查时间，满 24 小时再检查；单个失败约 1 小时后重试，不阻塞其他引擎或客户端更新检查。调度每 15 分钟触发，休眠、离线或维护会使实际检查延后。
+- npm 引擎使用轻量 `dist-tags`，传输端与客户端都限制响应大小为 64 KiB。旧传输端不支持该接口（400/404/405）时，客户端退回单版本 `/latest`，Claude 在本机版本高于 stable 时仍可查询 `/next`；不向客户端下载完整版本历史。Cursor 与 Antigravity 保留各自的原生版本来源。
+- 桌面环境页与 Web 引擎管理显示最近尝试时间、上次成功时间及失败/过期提示。旧客户端或旧缓存没有时间记录时，不再声称“已是最新”；失败仍保留先前查到的版本和可升级提示。
+- 自动检查只查询版本，不下载客户端、不升级 CLI、不触发模型目录发现，也不修改任务或权限。安装仍需用户明确操作。
+- 完整生效需升级桌面客户端并重新部署 Web 与更新传输服务；若业务 Relay 承载 `/api/agent/npm/*`，部署该 Relay，若配置独立 `UPDATE_TRANSFER_URL`，部署独立传输容器。路由、凭据和安装包校验策略保持兼容。
 
 ## 10. 安全建议
 

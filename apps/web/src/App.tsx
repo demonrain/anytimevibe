@@ -307,6 +307,26 @@ function GeminiModelCatalogNotice({ capability }: { capability: EngineCapability
     ? "geminiModelCatalogConfiguredOnly" : "geminiModelCatalogUnavailable")}</p>;
 }
 
+function engineVersionCheckFresh(info: CliEngineInfo | undefined): boolean {
+  const checkedAt = info?.versionCheck?.checkedAt;
+  const now = Date.now();
+  return info?.versionCheck?.status === "ok" && checkedAt !== undefined && checkedAt <= now && now - checkedAt < 24 * 60 * 60 * 1000;
+}
+
+function EngineVersionCheckNotice({ info }: { info: CliEngineInfo | undefined }) {
+  const { t, locale } = useI18n();
+  if (!info?.ready) return null;
+  const check = info.versionCheck;
+  const time = (value: number) => new Date(value).toLocaleString(locale, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  return <p className={`engine-version-check ${check?.status === "error" ? "failed" : ""}`} role="status">
+    {!check ? t("engineCheckUnknown") : <>
+      {check.status === "error" ? t("engineCheckFailed") : engineVersionCheckFresh(info) ? t("engineCheckSucceeded") : t("engineCheckStale")}
+      {` · ${t("engineCheckAttempted")}: ${time(check.attemptedAt)}`}
+      {check.checkedAt !== undefined && ` · ${t("engineCheckLastSuccess")}: ${time(check.checkedAt)}`}
+    </>}
+  </p>;
+}
+
 function usesPerModelEffort(engine: CliEngine): boolean {
   // Cursor / Antigravity / Grok / Codex expose per-model effort lists.
   // Claude keeps a shared engine-level effort dropdown.
@@ -5701,7 +5721,7 @@ export function EngineManagementDialog({
           const uninstallReason = info?.uninstall?.reason || (info?.uninstall?.supported === true ? "" : t("engineUninstallNeedsCheck"));
           const installSource = info?.uninstall?.source === "npm" ? "npm" : info?.uninstall?.source === "homebrew" ? "Homebrew"
             : info?.uninstall?.source === "native" ? t("engineInstallSourceNative") : info?.uninstall?.source === "pi-managed" ? "Pi managed" : t("engineInstallSourceUnknown");
-          const upToDate = Boolean(installed && info?.latestVersion && info.updateAvailable === false);
+          const upToDate = Boolean(installed && info?.latestVersion && info.updateAvailable === false && engineVersionCheckFresh(info));
           const isThisRequest = request?.cliEngine === engine;
           const rowBusy = globalBusy && (isThisRequest || engineOperation?.commandId === request?.commandId);
           return <article className={`engine-management-row ${installed ? "installed" : "missing"}`} key={engine}>
@@ -5711,7 +5731,8 @@ export function EngineManagementDialog({
             </div>
             <div className="engine-management-meta">
               <div><span>CLI</span><code>{info?.version || t("engineVersionUnknown")}</code></div>
-              {info?.latestVersion && <div><span>{t("engineLatest")}</span><code className={info.updateAvailable ? "outdated" : ""}>{info.latestVersion}{info.updateAvailable ? ` · ${t("engineUpdateAvailable")}` : ""}</code></div>}
+              {info?.latestVersion && <div><span>{t(engineVersionCheckFresh(info) ? "engineLatest" : "engineCachedLatest")}</span><code className={info.updateAvailable ? "outdated" : ""}>{info.latestVersion}{info.updateAvailable ? ` · ${t("engineUpdateAvailable")}` : ""}</code></div>}
+              <EngineVersionCheckNotice info={info} />
               <div><span>{t("engineModelCount")}</span><code>{engine === "gemini" && capability?.modelCatalogSource !== "cli" && !capability?.models.length ? "—" : capability?.models.length ?? "—"}</code></div>
               <div><span>{t("engineCatalogSource")}</span><code>{engine === "gemini" && capability?.modelCatalogSource === "fallback" ? t("engineCatalogUnavailable") : sourceLabel(capability?.modelCatalogSource)}</code></div>
               <GeminiModelCatalogNotice capability={capability} />

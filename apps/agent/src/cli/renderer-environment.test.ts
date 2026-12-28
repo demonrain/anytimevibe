@@ -66,6 +66,21 @@ async function fixture(locale = "zh-CN") {
 }
 
 describe("desktop environment uninstall controls", () => {
+  it("does not label failed or stale cached CLI metadata as latest", async () => {
+    const f = await fixture();
+    Object.assign(f.state.availableEngines.find((item) => item.engine === "pi")!, {
+      latestVersion: "1.0.0", updateAvailable: false,
+      versionCheck: { status: "error", checkedAt: 1000, attemptedAt: 2000 }
+    });
+    f.update();
+    expect(f.environment.innerHTML).toContain("检查失败");
+    expect(f.environment.innerHTML).toContain("上次成功");
+    expect(f.environment.innerHTML).not.toContain("已是最新");
+    f.state.availableEngines.find((item) => item.engine === "pi")!.versionCheck!.status = "ok";
+    f.update();
+    expect(f.environment.innerHTML).toContain("已过期");
+    expect(f.environment.innerHTML).not.toContain("已是最新");
+  });
   it("disables unverified installations and displays the reason before invoking IPC", async () => {
     const f = await fixture(); f.state.availableEngines.find((item) => item.engine === "pi")!.uninstall = { supported: false, source: "pi-managed", reason: "此来源需手动卸载" }; f.update();
     const button = f.environment.querySelectorAll("button[data-uninstall]").find((item) => item.getAttribute("data-uninstall") === "pi")!;

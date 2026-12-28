@@ -155,7 +155,11 @@ type AgentConfig = {
   pendingPushHints?: PendingPushHint[];
   clientUpdateIntent?: ClientUpdateIntent;
   dailyUpdateChecks?: Record<string, number>;
-  dailyUpdateVersions?: { client?: string; engines?: Partial<Record<CliEngine, string>> };
+  dailyUpdateVersions?: {
+    client?: string;
+    engines?: Partial<Record<CliEngine, string>>;
+    checks?: Partial<Record<CliEngine, CliEngineInfo["versionCheck"]>>;
+  };
 };
 
 type PublicState = {
@@ -2152,6 +2156,24 @@ function rendererHtml(): string {
     var reason=capability&&capability.reason||(!capability?(locale==='en'?'Check the engine to verify uninstall support':'请检查引擎以确认卸载能力'):'');
     return (locale==='en'?'Installation: ':'安装来源：')+label+(reason?' · '+reason:'');
   }
+  function engineVersionCheckFresh(info){
+    var check=info&&info.versionCheck;
+    var now=Date.now();
+    return !!(check&&check.status==='ok'&&typeof check.checkedAt==='number'&&check.checkedAt<=now&&now-check.checkedAt<24*60*60*1000);
+  }
+  function engineVersionCheckNote(info){
+    if(!info||!info.ready) return '';
+    var check=info.versionCheck;
+    var text=locale==='en'?'No check history; select Recheck':'尚无检查记录，请点击重新检测';
+    if(check){
+      text=check.status==='error'?(locale==='en'?'Check failed; will retry automatically':'检查失败，将自动重试')
+        :engineVersionCheckFresh(info)?(locale==='en'?'Version check succeeded':'版本检查成功')
+        :(locale==='en'?'Out of date check; will check again automatically':'检查结果已过期，将自动重新检查');
+      text+=' · '+(locale==='en'?'Last attempt: ':'最近检查：')+new Date(check.attemptedAt).toLocaleString();
+      if(typeof check.checkedAt==='number') text+=' · '+(locale==='en'?'Last successful check: ':'上次成功：')+new Date(check.checkedAt).toLocaleString();
+    }
+    return '<small class="check-source">'+escapeHtml(text)+'</small>';
+  }
   function maintenanceIsRunning(state){
     var operation=state.engineManagement&&state.engineManagement.operation;
     return !!(operation&&operation.phase!=='completed'&&operation.phase!=='failed');
@@ -2230,7 +2252,7 @@ function rendererHtml(): string {
           if(item.ready&&item.version&&item.latestVersion){
             versionText=item.updateAvailable
               ? (versionText+' → '+item.latestVersion)
-              : (versionText+(locale==='en'?' (latest)':'（已是最新）'));
+              : (versionText+(engineVersionCheckFresh(item)?(locale==='en'?' (latest)':'（已是最新）'):''));
           }
           var action=!item.ready
             ? '<button data-install="'+escapeHtml(item.engine)+'" class="secondary">'+escapeHtml(t('installCli'))+'</button>'
@@ -2238,7 +2260,7 @@ function rendererHtml(): string {
           if(item.ready&&api&&api.uninstallEnvironment){
             action+='<button data-uninstall="'+escapeHtml(item.engine)+'" class="danger">'+escapeHtml(t('uninstallCli'))+'</button>';
           }
-          var sourceNote=item.ready?'<small class="check-source">'+escapeHtml(installationDescription(item))+'</small>':'';
+          var sourceNote=item.ready?'<small class="check-source">'+escapeHtml(installationDescription(item))+'</small>'+engineVersionCheckNote(item):'';
           var tone=item.ready?(item.updateAvailable?'warn':'ok'):'';
           return '<div class="check '+tone+'"><b>'+escapeHtml(label)+'</b><span title="'+escapeHtml(versionText)+'">'+escapeHtml(versionText)+sourceNote+'</span><div class="check-actions">'+action+'</div></div>';
         }).join('');
@@ -2246,9 +2268,9 @@ function rendererHtml(): string {
         if(env.codexCompatible&&codexInfo&&codexInfo.latestVersion){
           codexVersionText=codexNeedsUpdate
             ? (codexVersionText+' → '+codexInfo.latestVersion)
-            : (codexVersionText+(locale==='en'?' (latest)':'（已是最新）'));
+            : (codexVersionText+(engineVersionCheckFresh(codexInfo)?(locale==='en'?' (latest)':'（已是最新）'):''));
         }
-        var codexSourceNote=env.codexInstalled?'<small class="check-source">'+escapeHtml(installationDescription(codexInfo))+'</small>':'';
+        var codexSourceNote=env.codexInstalled?'<small class="check-source">'+escapeHtml(installationDescription(codexInfo))+'</small>'+engineVersionCheckNote(codexInfo):'';
         environment.innerHTML='<div class="check '+(env.nodeInstalled?'ok':'')+'"><b>Node.js</b><span>'+escapeHtml(env.nodeVersion||(locale==='en'?'Not installed':'未安装'))+'</span>'+nodeAction+'</div><div class="check '+(env.codexCompatible?(codexNeedsUpdate?'warn':'ok'):'')+'"><b>Codex CLI</b><span title="'+escapeHtml(codexVersionText)+'">'+escapeHtml(codexVersionText)+codexSourceNote+'</span><div class="check-actions">'+codexAction+'</div></div>'+engineExtra;
         ['install','update','uninstall'].forEach(function(action){
           environment.querySelectorAll('button[data-'+action+']').forEach(function(button){
@@ -7810,42 +7832,67 @@ async function refreshAvailableEngines(options: {
     : refreshedCapabilities.length ? refreshedCapabilities : publicState.engineCapabilities;
   // Latest-version probes use the configured update transport. Skip on routine host.status publishes;
   // recheck / update flows pass checkUpdates to refresh the outdated badges.
+  const restoredEngines = detectedEngines.map((item) => {
+    // Preserve cached metadata and its provenance across routine detection and restarts.
+    const previous = publicState.availableEngines.find((engine) => engine.engine === item.engine);
+    const latestVersion = previous?.latestVersion ?? config.dailyUpdateVersions?.engines?.[item.engine];
+    const versionCheck = previous?.versionCheck ?? config.dailyUpdateVersions?.checks?.[item.engine];
+    return {
+      ...item,
+      ...(versionCheck ? { versionCheck } : {}),
+      ...(latestVersion ? { latestVersion,
+        updateAvailable: item.ready && isUpdateAvailable(normalizeVersionLabel(item.version), latestVersion) } : {})
+    };
+  });
   const availableEngines = options.checkUpdates
-    ? await enrichEnginesWithLatestVersions(detectedEngines, { force: true }).catch(() => detectedEngines)
-    : detectedEngines.map((item) => {
-        // Preserve previously discovered latest/update flags across non-check refreshes.
-        const previous = publicState.availableEngines.find((engine) => engine.engine === item.engine);
-        const latestVersion = previous?.latestVersion ?? config.dailyUpdateVersions?.engines?.[item.engine];
-        if (!latestVersion) return item;
-        return {
-          ...item,
-          latestVersion,
-          updateAvailable: item.ready && isUpdateAvailable(normalizeVersionLabel(item.version), latestVersion)
-        };
-      });
+    ? await enrichEnginesWithLatestVersions(restoredEngines, { force: true })
+    : restoredEngines;
   updateState({
     availableEngines,
     engineCapabilities,
     engineManagement: engineManagementSnapshot(),
     cliEngine: taskStore.getDefaultEngine()
   });
+  if (options.checkUpdates) await rememberEngineVersionChecks();
+}
+
+async function rememberEngineVersionChecks(): Promise<void> {
+  config.dailyUpdateVersions = {
+    ...config.dailyUpdateVersions,
+    engines: Object.fromEntries(publicState.availableEngines.flatMap((item) => item.latestVersion ? [[item.engine, item.latestVersion]] : [])),
+    checks: Object.fromEntries(publicState.availableEngines.flatMap((item) => item.versionCheck ? [[item.engine, item.versionCheck]] : []))
+  };
+  await saveConfig();
 }
 
 /** Network metadata only: never start model probes, change binaries, or replace runtime readiness. */
-async function checkInstalledEngineUpdates(): Promise<void | false> {
-  await refreshAgentUpdateNetwork();
-  const snapshot = publicState.availableEngines.filter((item) => item.ready).map((item) => ({
-    engine: item.engine, ready: item.ready, ...(item.version ? { version: item.version } : {})
-  }));
-  const checked = await enrichEnginesWithLatestVersions(snapshot, { force: true });
+async function checkInstalledEngineUpdates(engine?: CliEngine): Promise<void | false> {
+  const snapshot = publicState.availableEngines.filter((item) => item.ready && (!engine || item.engine === engine));
+  if (!snapshot.length) return false;
+  let checked: CliEngineInfo[];
+  try {
+    await refreshAgentUpdateNetwork();
+    checked = await enrichEnginesWithLatestVersions(snapshot, { force: true });
+  } catch {
+    checked = snapshot.map((item) => ({ ...item, versionCheck: {
+      ...item.versionCheck, status: "error", attemptedAt: Date.now()
+    } }));
+  }
   updateState({ availableEngines: publicState.availableEngines.map((item) => {
-    const latest = checked.find((result) => result.engine === item.engine)?.latestVersion;
-    if (!item.ready || !latest) return item;
-    return { ...item, latestVersion: latest, updateAvailable: isUpdateAvailable(normalizeVersionLabel(item.version), latest) };
+    const result = checked.find((entry) => entry.engine === item.engine);
+    if (!item.ready || !result) return item;
+    const latest = result.latestVersion;
+    return { ...item, ...(result.versionCheck ? { versionCheck: result.versionCheck } : {}),
+      ...(latest && result.versionCheck?.status === "ok" ? { latestVersion: latest,
+        updateAvailable: isUpdateAvailable(normalizeVersionLabel(item.version), latest) } : {}) };
   }) });
+  await rememberEngineVersionChecks();
+  for (const item of checked) {
+    if (item.versionCheck?.status !== "ok") logWarn(`CLI version check failed: ${item.engine}; will retry after one hour`);
+  }
   await publishHostStatus({ refresh: false });
   // Missing live results are not a successful daily check; retain old badges and retry later.
-  if (checked.some((item) => !item.latestVersion)) return false;
+  if (checked.some((item) => item.versionCheck?.status !== "ok")) return false;
 }
 
 /** Last quota sample from host.quota.refresh (attached to subsequent host.status). */
@@ -10478,13 +10525,15 @@ app.whenReady().then(async () => {
     allowed: () => Boolean(config.relayUrl && publicState.environmentReady
       && !quitting && !installingUpdate && !clientUpdateController?.applying && !engineMaintenanceInstance?.busy),
     lastChecked: config.dailyUpdateChecks ?? {},
-    checks: {
+    checks: () => ({
       client: async () => {
         if (!app.isPackaged || updateCheckInFlight || ["downloading", "ready", "waiting", "installing"].includes(publicState.update.status)) return false;
         await checkForAgentUpdate({ download: false });
       },
-      engines: checkInstalledEngineUpdates
-    },
+      ...Object.fromEntries(publicState.availableEngines.filter((item) => item.ready).map((item) => [
+        `engine:${item.engine}`, () => checkInstalledEngineUpdates(item.engine)
+      ]))
+    }),
     save: async (state) => {
       config.dailyUpdateChecks = state;
       config.dailyUpdateVersions = {

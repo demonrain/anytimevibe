@@ -283,6 +283,7 @@ export function registerUpdateRelayRoutes(app: FastifyInstance, options: UpdateR
   const allowedPackages = new Set(ROOT_PACKAGES);
   const artifacts = new Map<string, Artifact>();
   const metadata = new Map<string, { value: Record<string, unknown>; expires: number }>();
+  const distTags = new Map<string, { value: Record<string, string>; expires: number }>();
   const metadataFile = (name: string) => path.join(cacheDir, `metadata-${createHash("sha256").update(`${registry}|${name}`).digest("hex")}.json`);
 
   function rewriteVersion(version: Record<string, unknown>, packageName: string): void {
@@ -392,7 +393,34 @@ export function registerUpdateRelayRoutes(app: FastifyInstance, options: UpdateR
 
   app.route({ method: ["GET", "HEAD"], url: `${PREFIX}/npm/*`, async handler(request, reply) {
     try {
-      const parsed = parseNpmPath(rawSuffix(request, `${PREFIX}/npm/`));
+      const suffix = rawSuffix(request, `${PREFIX}/npm/`);
+      if (suffix.startsWith("-/package/") && suffix.endsWith("/dist-tags")) {
+        const parsed = parseNpmPath(suffix.slice("-/package/".length, -"/dist-tags".length));
+        if (parsed.version || parsed.tarball) throw new TransportError("invalid_update_path", 400);
+        if (!ROOT_PACKAGES.includes(parsed.packageName)) throw new TransportError("update_package_not_allowed", 403);
+        let cached = distTags.get(parsed.packageName);
+        const hit = !!cached && cached.expires > Date.now();
+        if (!hit) {
+          const cleanRequest = { ...request, headers: { accept: "application/json" } } as FastifyRequest;
+          const transfer = await openUpstream(new URL(`-/package/${parsed.packageName}/dist-tags`, registry), cleanRequest, reply, options, "GET");
+          if (transfer.response.status !== 200) {
+            await transfer.response.body?.cancel(); transfer.finish();
+            throw new TransportError("update_metadata_upstream", transfer.response.status);
+          }
+          const value: unknown = JSON.parse((await boundedBody(transfer, 64 * 1024)).toString("utf8"));
+          if (!isRecord(value) || !Object.keys(value).length || Object.entries(value).some(([tag, version]) =>
+            !VERSION_OR_TAG.test(tag) || typeof version !== "string" || !VERSION_OR_TAG.test(version))) throw new TransportError("invalid_update_metadata");
+          cached = { value: value as Record<string, string>, expires: Date.now() + METADATA_TTL };
+          distTags.set(parsed.packageName, cached);
+        }
+        const body = JSON.stringify(cached!.value);
+        const etag = `"${createHash("sha256").update(body).digest("hex")}"`;
+        reply.header("etag", etag).header("cache-control", "public, max-age=300").header("x-anytimevibe-cache", hit ? "HIT" : "MISS");
+        if (request.headers["if-none-match"] === etag) return reply.code(304).send();
+        reply.header("content-type", "application/json").header("content-length", Buffer.byteLength(body));
+        return reply.send(request.method === "HEAD" ? undefined : body);
+      }
+      const parsed = parseNpmPath(suffix);
       if (!allowedPackages.has(parsed.packageName)) throw new TransportError("update_package_not_allowed", 403);
       if (parsed.tarball) {
         const key = `${parsed.packageName}/-/${parsed.tarball}`;

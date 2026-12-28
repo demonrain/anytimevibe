@@ -9,7 +9,7 @@ const source = createSourceFile("main.ts", readFileSync(path.resolve("apps/agent
 function productionFunction(name: string, context: object) {
   const declaration = source.statements.find((node) => isFunctionDeclaration(node) && node.name?.text === name);
   if (!declaration) throw new Error(`Missing function ${name}`);
-  const helpers = source.statements.filter((node) => isFunctionDeclaration(node) && node.name?.text === "engineManagementSnapshot");
+  const helpers = source.statements.filter((node) => isFunctionDeclaration(node) && ["engineManagementSnapshot", "rememberEngineVersionChecks"].includes(node.name?.text || ""));
   return new Script(`${transpileModule([...helpers, declaration].map((node) => node.getText(source)).join("\n"), { compilerOptions: { target: ScriptTarget.ES2022, module: ModuleKind.CommonJS } }).outputText}\n${name};`).runInNewContext(context);
 }
 
@@ -37,13 +37,14 @@ describe("automatic checks integration", () => {
     const state = { availableEngines: [], engineCapabilities: [], environment: {} };
     const refresh = productionFunction("refreshAvailableEngines", {
       publicState: state, codex: null, codexCommand: "codex", codexVersion: "unknown", engineMaintenanceInstance: null, busyCodingEngines: () => [],
-      config: { dailyUpdateVersions: { engines: { pi: "1.1.0" } } },
+      config: { dailyUpdateVersions: { engines: { pi: "1.1.0" }, checks: { pi: { status: "error", checkedAt: 1000, attemptedAt: 2000 } } } },
       detectAvailableEngines: async () => [{ engine: "pi", ready: true, version: "1.0.0" }],
       normalizeVersionLabel: (version: string) => version, isUpdateAvailable: () => true,
       taskStore: { getDefaultEngine: () => "pi" }, updateState: (patch: object) => Object.assign(state, patch)
     });
     await refresh({ forceModels: false });
-    expect(state.availableEngines[0]).toMatchObject({ latestVersion: "1.1.0", updateAvailable: true });
+    expect(state.availableEngines[0]).toMatchObject({ latestVersion: "1.1.0", updateAvailable: true,
+      versionCheck: { status: "error", checkedAt: 1000, attemptedAt: 2000 } });
   });
   it("restores a cached client update notice without starting a download", () => {
     const state = { update: { status: "idle" } };
@@ -57,12 +58,35 @@ describe("automatic checks integration", () => {
   it("retains known update notices when the version source is offline and requests a retry", async () => {
     const state = { availableEngines: [{ engine: "pi", ready: true, version: "1.0.0", latestVersion: "1.1.0", updateAvailable: true }] };
     const check = productionFunction("checkInstalledEngineUpdates", {
-      publicState: state, refreshAgentUpdateNetwork: async () => {},
-      enrichEnginesWithLatestVersions: async (items: unknown) => items,
+      publicState: state, config: {}, saveConfig: async () => {}, logWarn: () => {}, refreshAgentUpdateNetwork: async () => {},
+      enrichEnginesWithLatestVersions: async (items: Array<object>) => items.map((item) => ({ ...item, versionCheck: { status: "error", attemptedAt: 2000 } })),
       updateState: (patch: object) => Object.assign(state, patch), publishHostStatus: async () => {}
     });
     expect(await check()).toBe(false);
-    expect(state.availableEngines[0]).toMatchObject({ latestVersion: "1.1.0", updateAvailable: true });
+    expect(state.availableEngines[0]).toMatchObject({ latestVersion: "1.1.0", updateAvailable: true, versionCheck: { status: "error", attemptedAt: 2000 } });
+  });
+  it("does not mark an empty installation list as checked for the day", async () => {
+    const check = productionFunction("checkInstalledEngineUpdates", {
+      publicState: { availableEngines: [] }, refreshAgentUpdateNetwork: async () => {},
+      enrichEnginesWithLatestVersions: async () => [], updateState: () => {}, publishHostStatus: async () => {},
+      config: {}, saveConfig: async () => {}, logWarn: () => {}
+    });
+    expect(await check()).toBe(false);
+  });
+  it("checks only the scheduled engine and persists failed check diagnostics", async () => {
+    const state = { availableEngines: [{ engine: "pi", ready: true, version: "1.0.0" }, { engine: "codex", ready: true, version: "2.0.0" }] };
+    const config: Record<string, any> = {};
+    const requested: string[] = [];
+    const check = productionFunction("checkInstalledEngineUpdates", {
+      publicState: state, config, saveConfig: async () => {}, logWarn: () => {}, refreshAgentUpdateNetwork: async () => {},
+      enrichEnginesWithLatestVersions: async (items: Array<{ engine: string }>) => items.map((item) => {
+        requested.push(item.engine); return { ...item, versionCheck: { status: "error", attemptedAt: 2000 } };
+      }),
+      updateState: (patch: object) => Object.assign(state, patch), publishHostStatus: async () => {}
+    });
+    expect(await check("pi")).toBe(false);
+    expect(requested).toEqual(["pi"]);
+    expect(config.dailyUpdateVersions.checks.pi).toEqual({ status: "error", attemptedAt: 2000 });
   });
   it("does not replace a downloaded or pending installation state during daily checks", async () => {
     const f = updaterFixture(); f.state.update = { status: "waiting", version: "1.1.0" };
@@ -73,7 +97,7 @@ describe("automatic checks integration", () => {
   it("keeps current runtime state if a CLI is removed while version requests are in flight", async () => {
     const state = { availableEngines: [{ engine: "pi", ready: true, version: "1.0.0", latestVersion: "1.0.0" }] };
     const check = productionFunction("checkInstalledEngineUpdates", {
-      publicState: state, refreshAgentUpdateNetwork: async () => {},
+      publicState: state, config: {}, saveConfig: async () => {}, logWarn: () => {}, refreshAgentUpdateNetwork: async () => {},
       enrichEnginesWithLatestVersions: async () => {
         state.availableEngines = [{ engine: "pi", ready: false, version: "", latestVersion: "1.0.0" }];
         return [{ engine: "pi", ready: true, version: "1.0.0", latestVersion: "1.1.0" }];

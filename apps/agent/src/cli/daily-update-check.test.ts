@@ -52,16 +52,47 @@ describe("daily update checks", () => {
     expect(f.effects).toEqual(["client", "engines"]);
   });
 
-  it("never overlaps ticks and rechecks the maintenance guard between operations", async () => {
+  it("does not let a pending client check block engine checks or overlap the same check", async () => {
     const f = fixture();
     let finish!: () => void;
     f.block(new Promise<void>((resolve) => { finish = resolve; }));
     const checker = f.create(); const first = checker.tick();
     await checker.tick();
-    expect(f.effects).toEqual(["client"]);
+    expect(f.effects).toEqual(["client", "engines"]);
     f.allow(false); finish(); await first;
-    expect(f.effects).toEqual(["client"]);
+    expect(f.effects).toEqual(["client", "engines"]);
     f.allow(true); await checker.tick();
     expect(f.effects).toEqual(["client", "engines"]);
+  });
+
+  it("serializes successful writes without losing independently completed checks", async () => {
+    let saved: Record<string, number> = {};
+    const writes: Record<string, number>[] = [];
+    let finish!: () => void;
+    const blocker = new Promise<void>((resolve) => { finish = resolve; });
+    const checker = new DailyUpdateCheck({
+      now: () => 1000, allowed: () => true, lastChecked: {},
+      checks: { client: async () => {}, codex: async () => {} },
+      save: async (state) => { writes.push({ ...state }); if (writes.length === 1) await blocker; saved = { ...state }; }
+    });
+    const tick = checker.tick();
+    await Promise.resolve(); await Promise.resolve();
+    finish(); await tick;
+    expect(saved).toEqual({ client: 1000, codex: 1000 });
+    expect(writes).toHaveLength(2);
+  });
+
+  it("discovers newly installed engines without rechecking successful engines", async () => {
+    const effects: string[] = [];
+    let installed = ["codex"];
+    const checker = new DailyUpdateCheck({
+      now: () => 1000, allowed: () => true, lastChecked: { engines: 999 },
+      checks: () => Object.fromEntries(installed.map((engine) => [engine, async () => { effects.push(engine); }])),
+      save: async () => {}
+    });
+    await checker.tick();
+    installed = ["codex", "gemini"];
+    await checker.tick();
+    expect(effects).toEqual(["codex", "gemini"]);
   });
 });
